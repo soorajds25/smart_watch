@@ -1,6 +1,14 @@
 #ifndef BATTERY_H
 #define BATTERY_H
 
+// ============================================================
+// BATTERY GAUGE
+// LiPo voltage via a 10k/15k divider on GPIO3. Pin millivolts (factory ADC
+// calibration) x VOLTAGE_DIVIDER_RATIO = battery volts, then a cubic LiPo
+// discharge curve gives 0-100 %. The main sketch averages 10 samples, smooths
+// with an EMA and treats >= 4.22 V as "charging".
+// ============================================================
+
 #include <Arduino.h>
 
 #define BATTERY_ADC_PIN 3

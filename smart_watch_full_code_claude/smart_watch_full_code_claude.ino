@@ -1,4 +1,30 @@
 // ============================================================
+// SMART WATCH FIRMWARE - main sketch
+//
+// ESP32-S3 health watch: heart rate + SpO2 (MAX30102), temperature/humidity
+// (AHT10), blood pressure (external monitor over UART), PCF85263A RTC,
+// 240x240 GC9A01 touch display (LVGL + SquareLine UI), cloud upload and OTA.
+// See README.md for the architecture diagram and a full description.
+//
+// Structure of this file (top to bottom):
+//   CONFIGURATION & GLOBAL STATE   state machine enums, timing constants
+//   STORED VALUES & QUEUE          persistent record queue (RTC_NOINIT memory)
+//   WATCHDOG                       60 s loop watchdog helpers
+//   LVGL SERVICE & HELPERS         display flush, touch read, toasts, timestamps
+//   EVENT CALLBACKS                UI button/switch handlers (never block here)
+//   OTA CORE LOGIC                 version check + firmware download
+//   CLOUD SYNC LOGIC               per-field upload of the queue
+//   BATTERY & CLOCK LOGIC          battery %, home-screen refresh
+//   POWER MANAGEMENT               ACTIVE -> IDLE (light sleep) -> DEEP SLEEP
+//   DEBUG SERIAL COMMANDS          r / b / n / h in the Serial Monitor
+//   MAIN SETUP / MAIN LOOP
+//
+// Golden rule: loop() must never block for long. Every sensor, network and UI
+// task is a small state machine polled from loop(); anything that must block
+// (an HTTPS request) feeds the watchdog and keeps the UI alive in between.
+// ============================================================
+
+// ============================================================
 // INCLUDES
 // ============================================================
 #include <TFT_eSPI.h>

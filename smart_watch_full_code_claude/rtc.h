@@ -1,6 +1,20 @@
 #ifndef RTC_H
 #define RTC_H
 
+// ============================================================
+// TIME KEEPING (PCF85263A RTC + NTP)
+// readRTC()      current local time (IST). Source: the RTC if it holds a valid
+//                time, else the ESP32 system clock once NTP set it this boot,
+//                else zeros (unixTime == 0 means "time unknown").
+// init_RTC()     at boot: checks the chip, forces 24 h mode, and decides
+//                whether the stored time is valid (oscillator-stop/STOP flags).
+// syncTimeRTC(true)  start an NTP request (needs Wi-Fi).
+// syncTimeRTC()      poll from loop(): when the NTP reply arrives, write it to
+//                the RTC (STOP, clear prescaler, burst-write, release STOP) and
+//                verify. The old RTC time stays in use until that succeeds.
+// rtcSyncCount   increments on each successful RTC write.
+// ============================================================
+
 #include <Arduino.h>
 #include <WiFi.h>
 #include <Wire.h>

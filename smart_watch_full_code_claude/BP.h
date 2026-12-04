@@ -1,6 +1,17 @@
 #ifndef BP_H
 #define BP_H
 
+// ============================================================
+// BLOOD PRESSURE MONITOR (UART log parser)
+// The external BP monitor prints a text log on its UART. We listen on
+// Serial1 (RX GPIO44, 115200 baud) and parse it line by line:
+//   "startBPTest"            -> 's' measurement started
+//   "end test" (+ "err:N")   -> 'f' finished pumping / 'e' error
+//   "MSG_POWER_DOWN"         -> 'o' monitor switched off
+//   "save record" + next line of hex "SYS DIA MAP HR" -> 'v' valid result
+// readBP() is non-blocking; it returns 'n' when no bytes arrived this call.
+// ============================================================
+
 #include <Arduino.h>
 
 #define BP_RX_PIN 44 // Default RX pin near the USB-C port on ESP32-S3 Zero 

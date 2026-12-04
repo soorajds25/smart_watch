@@ -1,6 +1,17 @@
 #ifndef WIFI_PORTAL_H
 #define WIFI_PORTAL_H
 
+// ============================================================
+// WI-FI SETUP HOTSPOT (captive portal)
+// startWiFiProvisioningPortal() opens a WPA2 access point "Smartwatch-Setup"
+// with a random 8-digit password (shown on Screen 10), a DNS server that
+// redirects every name to 192.168.4.1, and a web form for the home Wi-Fi.
+// Saving stores SSID/password in NVS ("dev_config") and sets
+// pending_portal_stop; loop() then closes the hotspot and connects.
+// The hotspot closes itself after PORTAL_TIMEOUT_MS. serviceWiFiPortal() must
+// be called from loop() while it is open.
+// ============================================================
+
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>

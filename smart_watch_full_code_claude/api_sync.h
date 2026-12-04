@@ -1,6 +1,18 @@
 #ifndef API_SYNC_H
 #define API_SYNC_H
 
+// ============================================================
+// CLOUD API CLIENT
+// Uploads single readings to the Vercel health API:
+//   POST cloudApiUrl, JSON body e.g. {"heart_rate":72,"recorded_at":"..."},
+//   header "Authorization: Bearer <device token>".
+// The device token comes from NVS ("dev_config"/"token"), falling back to
+// DEFAULT_DEVICE_TOKEN_VALUE from secrets.h. If a response contains
+// "new_token", it replaces the stored token (device assigned to a user).
+// One TLS session is kept alive across uploads; call cloudSessionClose() when
+// a batch ends or Wi-Fi goes down. All calls have timeouts (see below).
+// ============================================================
+
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>

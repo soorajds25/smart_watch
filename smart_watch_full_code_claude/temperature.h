@@ -1,6 +1,14 @@
 #ifndef TEMPERATURE_H
 #define TEMPERATURE_H
 
+// ============================================================
+// TEMPERATURE / HUMIDITY (AHT10)
+// Thin wrapper around the non-blocking driver in src/AHT10. The measurement
+// state machine in the main sketch calls aht.startMeasurement() and polls
+// aht.update() every loop pass; nothing here ever waits in a loop.
+// Note: the AHT10 measures the surrounding air, not body temperature.
+// ============================================================
+
 #include <Arduino.h>
 #include <Wire.h>
 #include "src/AHT10/AHT10.h"   // non-blocking driver (replaces Adafruit_AHTX0)
