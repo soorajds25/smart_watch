@@ -70,6 +70,6 @@
 #define BATT_MIN_VOLTAGE 3.2f
 
 // Display Settings
-#define DEFAULT_BRIGHTNESS   80   // percent 0-100 (same scale as the brightness slider)
+#define DEFAULT_BRIGHTNESS   0    // percent 0-100 (same scale as the brightness slider); 0 = dimmest, still visible (PWM 25/255)
 
 #endif // CONFIG_H
