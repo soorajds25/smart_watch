@@ -379,11 +379,6 @@ Enable the flags in [`config.h`](config.h) and open the Serial Monitor at 115200
 ## Known limitations
 
 - **No TLS certificate checks:** all HTTPS uses `setInsecure()`, so OTA downloads are not authenticated against tampering. Signed firmware or pinned root certificates are recommended before wide deployment.
-- **Temperature is ambient:** the AHT10 measures the surrounding air, not body temperature.
 - **SpO2 is uncalibrated:** `103 − 17·R` is an empirical line. Calibrate `SPO2_CAL_A/B` against a reference pulse oximeter. This is not a medical device.
 - **NTP may be blocked:** on networks that block UDP 123, syncs upload data but report "time pending".
 - **Settings reset on deep sleep:** Continuous Measuring and brightness are not saved across deep sleep or reboot.
-- **Bluetooth:** the switch on Screen 6 has no function yet.
-- **The CST816S library** prints `0xA7 error` at every boot; it is harmless.
-- **Deep-sleep wake has no filter:** the ext0 wake reacts to any low pulse on GPIO 1. Noise on the button line can wake the watch; a 100 nF capacitor to GND filters it.
-- **Secrets in history:** the device token and an old Wi-Fi password exist in earlier git commits. Rotate them if the repository is shared.
