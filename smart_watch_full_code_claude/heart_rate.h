@@ -229,23 +229,74 @@ inline void stop_HEART() {
   hr_running = false;
 }
 
+// ---------------- Direct FIFO access ----------------
+// The SparkFun library's check() buffers only STORAGE_SIZE (4) samples = 160 ms;
+// anything older is silently overwritten when loop() is slow (LVGL redraws,
+// HTTPS). We read the sensor's own 32-sample FIFO (1.28 s) directly instead,
+// and use the overflow counter to detect a gap in the data.
+#define HEART_I2C_ADDR        0x57
+#define HEART_REG_FIFO_WR     0x04
+#define HEART_REG_FIFO_OVF    0x05
+#define HEART_REG_FIFO_RD     0x06
+#define HEART_REG_FIFO_DATA   0x07
+#define HEART_FIFO_DEPTH      32
+#define HEART_BYTES_PER_SAMPLE 6       // Red (3 bytes) + IR (3 bytes)
+#define HEART_READ_CHUNK      16       // samples per I2C read (96 bytes < Wire buffer)
+
+static bool hr_read_reg(uint8_t reg, uint8_t &value) {
+  Wire.beginTransmission(HEART_I2C_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)HEART_I2C_ADDR, (uint8_t)1) != 1) return false;
+  value = (uint8_t)Wire.read();
+  return true;
+}
+
+// Samples were lost: keep the DC baselines, but restart beat timing so a
+// missing stretch of signal is never measured as one long beat interval.
+static void hr_timing_gap() {
+  hr_haveLast = false;
+  hr_pulseUp = false;
+  spo2_cycle_start();
+}
+
 // Non-blocking: call every loop() pass while measuring
 inline void heart_update() {
   if (!hr_running || (hr_done && spo2_done())) return;   // both results ready: nothing left to do
 
-  hrSensor.check();                     // read the sensor FIFO
-  int n = hrSensor.available();
+  uint8_t wr = 0, rd = 0, ovf = 0;
+  if (!hr_read_reg(HEART_REG_FIFO_OVF, ovf) ||
+      !hr_read_reg(HEART_REG_FIFO_WR, wr) ||
+      !hr_read_reg(HEART_REG_FIFO_RD, rd)) return;
+
+  int n = (wr - rd) & (HEART_FIFO_DEPTH - 1);
+  if (ovf != 0) {                       // FIFO filled up and old samples were dropped
+    n = HEART_FIFO_DEPTH;
+    hr_timing_gap();
+  }
   if (n <= 0) return;
 
   uint32_t now = millis();
-  for (int k = 0; k < n; k++) {
-    uint32_t ir  = hrSensor.getFIFOIR();
-    uint32_t red = hrSensor.getFIFORed();
-    hrSensor.nextSample();
-    // Newest sample ~ now; older ones are one sample period earlier each
-    double t = (double)now - (double)(n - 1 - k) * HEART_SAMPLE_PERIOD_MS;
-    hr_process_sample(ir, red, t);
-    if (hr_done && spo2_done()) break;
+  int k = 0;
+  while (k < n) {
+    int chunk = n - k;
+    if (chunk > HEART_READ_CHUNK) chunk = HEART_READ_CHUNK;
+
+    Wire.beginTransmission(HEART_I2C_ADDR);
+    Wire.write(HEART_REG_FIFO_DATA);
+    if (Wire.endTransmission(false) != 0) return;
+    int want = chunk * HEART_BYTES_PER_SAMPLE;
+    if (Wire.requestFrom((uint8_t)HEART_I2C_ADDR, (uint8_t)want) != want) return;
+
+    for (int c = 0; c < chunk; c++, k++) {
+      uint32_t red = ((uint32_t)Wire.read() << 16) | ((uint32_t)Wire.read() << 8) | Wire.read();
+      uint32_t ir  = ((uint32_t)Wire.read() << 16) | ((uint32_t)Wire.read() << 8) | Wire.read();
+      red &= 0x3FFFF;                   // 18-bit ADC
+      ir  &= 0x3FFFF;
+      // Newest sample ~ now; older ones are one sample period earlier each
+      double t = (double)now - (double)(n - 1 - k) * HEART_SAMPLE_PERIOD_MS;
+      if (!(hr_done && spo2_done())) hr_process_sample(ir, red, t);
+    }
   }
 }
 

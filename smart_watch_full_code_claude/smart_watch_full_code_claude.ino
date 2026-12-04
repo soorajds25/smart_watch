@@ -15,6 +15,7 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_ota_ops.h" 
+#include "esp_task_wdt.h"
 
 #include "config.h" 
 #include "ota.h"
@@ -64,7 +65,8 @@ unsigned long temp_meas_start = 0, last_temp_poll = 0;
 float last_temp_val = 0.0;
 int temp_stable_count = 0;
 
-unsigned long bp_last_activity = 0, bp_meas_start = 0;      
+unsigned long bp_last_activity = 0, bp_meas_start = 0;
+bool bp_link_seen = false;   // monitor has sent data during this measurement      
 #ifndef BP_TIMEOUT_MS
 #define BP_TIMEOUT_MS 70000           
 #endif
@@ -92,15 +94,30 @@ int current_brightness = DEFAULT_BRIGHTNESS;
 int last_button_val = HIGH, button_state = HIGH;
 unsigned long last_debounce = 0;
 
+// Debounce: a press must read LOW steadily for this long to count.
+#define BUTTON_DEBOUNCE_MS       50
+// Shorter debounce for the press that woke the CPU from light sleep, so a quick
+// tap isn't lost (the 50 ms window would expire after the finger is gone).
+// Still long enough to reject brief glitches/noise on the line.
+#define BUTTON_WAKE_DEBOUNCE_MS  15
+bool woke_by_button = false;      // last light-sleep wake came from the button
+
 lv_obj_t* current_screen = NULL;
 unsigned long left_hr_screen_time = 0, left_temp_screen_time = 0;
 
 bool is_wifi_on = false, wifi_connecting = false;
 unsigned long wifi_start_time = 0;
 
-enum SyncState { SYNC_IDLE, SYNC_START, SYNC_WAIT_WIFI, SYNC_EXECUTE };
+enum SyncState {
+    SYNC_IDLE,
+    SYNC_START,
+    SYNC_WAIT_WIFI,
+    SYNC_EXECUTE
+};
+
 SyncState sync_state = SYNC_IDLE;
 unsigned long sync_timer = 0;
+uint32_t rtc_sync_baseline = 0;
 
 bool trigger_ota_process = false;
 unsigned long last_1sec_timer = 0, last_battery_timer = 0;
@@ -115,19 +132,64 @@ RTC_DATA_ATTR int stored_bp_sys = 0, stored_bp_dia = 0, stored_bp_hr = 0;
 float smoothed_batt_v = 0.0;
 int stored_battery = 0;
 
+// One queued measurement. Unused fields are 0. Each field is uploaded as its own
+// reading; sent_mask records which ones the server has accepted, so a retry
+// never re-sends a reading that already went through.
 struct HealthRecord {
-  int hr, spo2, hum;
-  float temp;
-  char timestamp[32]; 
-  bool has_data;
-  uint8_t sent_mask;
+  uint32_t unix_time;   // RTC time of the measurement; 0 = RTC was not set yet
+  uint32_t mono_s;      // mono_now_s() at measurement (used to date it later)
+  float    temp;
+  int16_t  hr, spo2, hum;
+  int16_t  bp_sys, bp_dia, bp_hr;
+  uint8_t  sent_mask;   // REC_* bits already uploaded
+  uint8_t  mono_gen;    // monotonic-clock generation mono_s belongs to
 };
 
-const int MAX_RECORDS = 120; 
-RTC_DATA_ATTR HealthRecord sync_queue[MAX_RECORDS];
-RTC_DATA_ATTR int queue_index = 0;
+enum : uint8_t {
+  REC_HR = 1, REC_TEMP = 2, REC_HUM = 4, REC_SPO2 = 8,
+  REC_BP_SYS = 16, REC_BP_DIA = 32, REC_BP_HR = 64
+};
+
+const int MAX_RECORDS = 120;
+
+// RTC_NOINIT memory survives deep sleep AND software resets (OTA, reboot
+// button), unlike RTC_DATA_ATTR which is re-initialised on every non-deep-sleep
+// boot. The magic value detects garbage after power-on or a layout change.
+#define QUEUE_MAGIC (0x51A70000UL ^ (uint32_t)sizeof(HealthRecord) ^ ((uint32_t)MAX_RECORDS << 8))
+struct PersistentQueue {
+  uint32_t magic;
+  int32_t  count;
+  uint32_t mono_at_sleep;   // mono_now_s() when entering deep sleep
+  uint32_t sys_at_sleep;    // time(nullptr) when entering deep sleep (0 = n/a)
+  uint8_t  mono_gen;
+  HealthRecord rec[MAX_RECORDS];
+};
+RTC_NOINIT_ATTR PersistentQueue pq;
+
+// Monotonic seconds that keep counting across light AND deep sleep (deep sleep
+// duration comes from the ESP32 system clock, which runs on the RTC timer and is
+// not touched by NTP while asleep). Restarts - with a new generation - after any
+// other reset, so measurements taken before the RTC was set can still be dated.
+uint32_t mono_base_s = 0;
+uint32_t mono_now_s() { return mono_base_s + (uint32_t)(esp_timer_get_time() / 1000000ULL); }
 
 lv_obj_t* toast_label = NULL;
+lv_timer_t* toast_timer = NULL;
+
+bool pending_version_check = false;
+bool reboot_pending = false;
+unsigned long reboot_requested_ms = 0;
+
+// ============================================================
+// WATCHDOG
+// The loop task is watched: if loop() stops returning for LOOP_WDT_TIMEOUT_S
+// (a hung driver, a stuck network call) the chip resets instead of staying
+// frozen until the battery dies. The worst legitimate block is one HTTPS request
+// (DNS ~4 s + connect 5 s + TLS handshake 10 s + response 8 s ~= 27 s), so long
+// operations feed it between steps. The timer is paused during light sleep.
+// ============================================================
+#define LOOP_WDT_TIMEOUT_S 60
+inline void wdt_feed() { esp_task_wdt_reset(); }
 
 // ============================================================
 // LVGL SERVICE & HELPERS
@@ -139,22 +201,82 @@ void lvgl_service() {
   lv_timer_handler();
 }
 
-void get_iso_timestamp(char* buffer) {
-  RTC_Data t = readRTC(); 
-  sprintf(buffer, "%04d-%02d-%02dT%02d:%02d:%02d+05:30", 
-          t.year, t.month, t.day, t.hour, t.minute, t.second);
+// unix time -> "YYYY-MM-DDTHH:MM:SS+05:30" (TZ is set to IST in init_RTC)
+bool format_iso_timestamp(uint32_t unix_time, char* buffer, size_t bufferSize) {
+  if (buffer == nullptr || bufferSize == 0) return false;
+  buffer[0] = '\0';
+  if (unix_time == 0) return false;
+  time_t t = (time_t)unix_time;
+  struct tm local = {};
+  if (localtime_r(&t, &local) == nullptr) return false;
+  return strftime(buffer, bufferSize, "%Y-%m-%dT%H:%M:%S+05:30", &local) > 0;
+}
+
+void init_persistent_queue(esp_sleep_wakeup_cause_t wake_cause) {
+  bool valid = pq.magic == QUEUE_MAGIC && pq.count >= 0 && pq.count <= MAX_RECORDS;
+  if (!valid) {
+    memset(&pq, 0, sizeof(pq));
+    pq.magic = QUEUE_MAGIC;
+    return;
+  }
+  if (wake_cause != ESP_SLEEP_WAKEUP_UNDEFINED && pq.sys_at_sleep != 0) {
+    // Woke from deep sleep: continue the monotonic clock across the sleep.
+    uint32_t now_sys = (uint32_t)time(nullptr);
+    uint32_t slept = (now_sys >= pq.sys_at_sleep) ? now_sys - pq.sys_at_sleep : 0;
+    mono_base_s = pq.mono_at_sleep + slept;
+  } else {
+    pq.mono_gen++;   // clock restarted: undated records from before can't be dated
+  }
+  pq.sys_at_sleep = 0;
+}
+
+// Give undated records a timestamp once the RTC is valid; drop the ones that
+// can no longer be dated (taken before a reset, while the RTC was unset).
+void backfill_record_timestamps() {
+  RTC_Data now = readRTC();
+  uint32_t mono = mono_now_s();
+  int w = 0;
+  for (int i = 0; i < pq.count; i++) {
+    HealthRecord& r = pq.rec[i];
+    if (r.unix_time == 0) {
+      if (r.mono_gen != pq.mono_gen) {
+        Serial.println("DEBUG: [QUEUE] Dropped undatable record");
+        continue;
+      }
+      if (now.unixTime != 0 && mono >= r.mono_s) r.unix_time = now.unixTime - (mono - r.mono_s);
+    }
+    if (w != i) pq.rec[w] = r;
+    w++;
+  }
+  pq.count = w;
+}
+
+// Append a record (oldest is dropped when full). Caller fills the fields.
+HealthRecord& new_record() {
+  if (pq.count >= MAX_RECORDS) {
+    memmove(&pq.rec[0], &pq.rec[1], sizeof(HealthRecord) * (MAX_RECORDS - 1));
+    pq.count = MAX_RECORDS - 1;
+  }
+  HealthRecord& r = pq.rec[pq.count++];
+  memset(&r, 0, sizeof(r));
+  r.unix_time = readRTC().unixTime;   // 0 if the RTC isn't set; dated later
+  r.mono_s = mono_now_s();
+  r.mono_gen = pq.mono_gen;
+  return r;
 }
 
 void queue_record(int hr, float temp, int hum, int spo2) {
-  if (queue_index >= MAX_RECORDS) {
-    for (int i = 1; i < MAX_RECORDS; i++) sync_queue[i - 1] = sync_queue[i];
-    queue_index = MAX_RECORDS - 1;
-  }
-  HealthRecord &r = sync_queue[queue_index];
-  r.hr = hr; r.temp = temp; r.hum = hum; r.spo2 = spo2; r.sent_mask = 0;
-  get_iso_timestamp(r.timestamp);
-  r.has_data = true;
-  queue_index++;
+  HealthRecord& r = new_record();
+  r.hr = hr; r.temp = temp; r.hum = hum; r.spo2 = spo2;
+}
+
+void queue_bp_record(int sys, int dia, int bp_hr) {
+  HealthRecord& r = new_record();
+  r.bp_sys = sys; r.bp_dia = dia; r.bp_hr = bp_hr;
+}
+
+void apply_brightness() {
+  analogWrite(TFT_BL_PIN, map(constrain(current_brightness, 0, 100), 0, 100, 25, 255));
 }
 
 void my_disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_t *color_p) {
@@ -179,9 +301,16 @@ void my_touchpad_read(lv_indev_drv_t * indev_driver, lv_indev_data_t * data) {
   }
 }
 
-void show_toast(const char* msg) {
-  if (power_state == PWR_IDLE) return;   
+// One toast at a time, with one timer: a stale timer from an earlier toast must
+// not delete the newer one early.
+void hide_toast() {
+  if (toast_timer != NULL) { lv_timer_del(toast_timer); toast_timer = NULL; }
   if (toast_label != NULL) { lv_obj_del(toast_label); toast_label = NULL; }
+}
+
+void show_toast(const char* msg) {
+  if (power_state == PWR_IDLE) return;
+  hide_toast();
   toast_label = lv_label_create(lv_layer_top());
   lv_obj_set_style_bg_color(toast_label, lv_color_black(), 0);
   lv_obj_set_style_bg_opa(toast_label, 200, 0);
@@ -191,7 +320,8 @@ void show_toast(const char* msg) {
   lv_label_set_text(toast_label, msg);
   lv_obj_align(toast_label, LV_ALIGN_TOP_MID, 0, 20);
   
-  lv_timer_create([](lv_timer_t* timer){
+  toast_timer = lv_timer_create([](lv_timer_t* timer){
+    toast_timer = NULL;
     if (toast_label) { lv_obj_del(toast_label); toast_label = NULL; }
     lv_timer_del(timer);
   }, 3000, NULL);
@@ -254,6 +384,8 @@ void start_hr_measurement(lv_event_t * e) { begin_hr_measurement(false); if (hr_
 
 void begin_temp_measurement() {
   if (temp_state != MEASURING) {
+    if (!aht10_present()) init_AHT10();            // retry a sensor that failed earlier (bounded)
+    if (!aht10_present()) { show_toast("Temp sensor not found"); return; }
     temp_state = MEASURING; temp_meas_start = millis(); last_temp_poll = 0; temp_stable_count = 0; last_temp_val = 0.0;
     set_button_state(ui_buttonTemp, ui_StartMeasure5, true, 0xB25100, 0x602000);
     lv_label_set_text(ui_tempLive, "--"); lv_label_set_text(ui_humLive, "--");
@@ -263,7 +395,7 @@ void start_temp_measurement(lv_event_t * e) { begin_temp_measurement(); }
 
 void start_bp_measurement(lv_event_t * e) {
   if (bp_state != MEASURING) {
-    bp_state = MEASURING; bp_last_activity = millis(); bp_meas_start = millis();         
+    bp_state = MEASURING; bp_last_activity = millis(); bp_meas_start = millis(); bp_link_seen = false;         
     init_BP(); 
     set_button_state(ui_buttonBP, ui_StartMeasure4, true, 0x007E79, 0x004040);
     lv_label_set_text(ui_sysLive, "--"); lv_label_set_text(ui_diaLive, "--"); lv_label_set_text(ui_heartRateLiveBP, "-- BPM");
@@ -310,10 +442,25 @@ void finish_measure_all() {
   show_toast(msg);
 }
 
+// Start connecting to the saved network (non-blocking; loop() watches the result)
+void wifi_connect_start() {
+  is_wifi_on = true;
+  lv_obj_add_state(ui_wifiSwitch, LV_STATE_CHECKED);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str());
+  wifi_connecting = true;
+  wifi_start_time = millis();
+}
+
 void wifi_toggle(lv_event_t * e) {
   lv_obj_t * sw = lv_event_get_target(e);
-  is_wifi_on = lv_obj_has_state(sw, LV_STATE_CHECKED);
-  if (is_wifi_on) {
+  bool want_on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+  if (is_provisioning) {
+    show_toast("Finish Wi-Fi setup first");
+    if (want_on) lv_obj_clear_state(sw, LV_STATE_CHECKED); else lv_obj_add_state(sw, LV_STATE_CHECKED);
+    return;
+  }
+  if (want_on) {
     if (g_wifi_ssid == "") {
       show_toast("No Wi-Fi Setup!");
       is_wifi_on = false;
@@ -321,51 +468,64 @@ void wifi_toggle(lv_event_t * e) {
       return;
     }
     show_toast("Wi-Fi Connecting...");
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str()); 
-    wifi_connecting = true;
-    wifi_start_time = millis();
+    wifi_connect_start();
   } else {
+    is_wifi_on = false;
     show_toast("Wi-Fi OFF");
+    cloudSessionClose();
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
     wifi_connecting = false;
   }
 }
 
-// Callback to cleanly restart the watch CPU without wiping NVS
+// Restart from loop() after 1 s so the toast actually gets drawn first
 void reboot_button_cb(lv_event_t * e) {
   show_toast("Rebooting Watch...");
-  delay(1000); // Brief pause so the toast is visible before reset
-  ESP.restart(); 
+  reboot_pending = true;
+  reboot_requested_ms = millis();
 }
 
 // SCREEN 10 SETUP BINDINGS
 void start_provisioning_cb(lv_event_t * e) {
+  if (is_provisioning) { show_toast("Hotspot already active"); return; }
+  if (sync_state != SYNC_IDLE || trigger_ota_process) { show_toast("Busy - try again shortly"); return; }
+
+  // The hotspot replaces station mode
+  if (is_wifi_on) {
+    cloudSessionClose();
+    is_wifi_on = false; wifi_connecting = false;
+    lv_obj_clear_state(ui_wifiSwitch, LV_STATE_CHECKED);
+  }
   startWiFiProvisioningPortal();
+
+  if (ui_wifihotspotinstructions) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "1. Connect phone to\n'" PORTAL_AP_SSID "'\nPassword: %s\n\n2. Open browser to\n192.168.4.1\n\n3. Enter Home Wi-Fi",
+             portal_password);
+    lv_textarea_set_text(ui_wifihotspotinstructions, buf);
+  }
   show_toast("Hotspot Active");
 }
 void cancel_provisioning_cb(lv_event_t * e) {
+  if (!is_provisioning) return;
   stopWiFiProvisioningPortal();
   show_toast("Hotspot Cancelled");
 }
 
 void brightness_slider_event_cb(lv_event_t * e) {
   lv_obj_t * slider = lv_event_get_target(e);
-  current_brightness = (int)lv_slider_get_value(slider); 
-  analogWrite(TFT_BL_PIN, map(current_brightness, 0, 100, 25, 255));
+  current_brightness = (int)lv_slider_get_value(slider);
+  apply_brightness();
 }
 
+// Never block inside an LVGL callback: the version check runs from loop().
 void screen8_loaded_cb(lv_event_t * e) {
   lv_label_set_text(ui_currentVersionNumber, currentFirmwareVersion);
   if (is_wifi_on && WiFi.status() == WL_CONNECTED) {
     lv_label_set_text(ui_latestVersionNumber, "Checking...");
-    lvgl_service(); 
-    HTTPClient http; http.begin(versionUrl);
-    if (http.GET() == HTTP_CODE_OK) {
-      String latest = http.getString(); latest.trim(); lv_label_set_text(ui_latestVersionNumber, latest.c_str());
-    } else { lv_label_set_text(ui_latestVersionNumber, "Error"); }
-    http.end();
+    pending_version_check = true;
   } else { lv_label_set_text(ui_latestVersionNumber, "No WiFi"); }
 }
 void screen8_unloaded_cb(lv_event_t * e) { _ui_opacity_set(ui_Popup1, 0); _ui_opacity_set(ui_Popup2, 0); }
@@ -374,8 +534,13 @@ void ota_confirm_event_cb(lv_event_t * e) { trigger_ota_process = true; }
 // ============================================================
 // OTA CORE LOGIC
 // ============================================================
+// TLS client for GitHub requests with a bounded handshake (the default is 120 s,
+// longer than the watchdog). TODO: certificate validation.
+static void prepare_tls_client(WiFiClientSecure& client) { client.setInsecure(); client.setHandshakeTimeout(10); }
+
 String fetchLatestVersion() {
-  HTTPClient http; http.begin(versionUrl);
+  WiFiClientSecure client; prepare_tls_client(client);
+  HTTPClient http; http.setConnectTimeout(5000); http.setTimeout(8000); http.begin(client, versionUrl);
   if (http.GET() == HTTP_CODE_OK) { String latest = http.getString(); latest.trim(); http.end(); return latest; }
   http.end(); return "";
 }
@@ -396,14 +561,16 @@ bool startOTAUpdate(WiFiClient* client, int contentLength) {
       lastDataTime = millis();
     }
     if (millis() - lastDataTime > 15000) { Update.abort(); return false; }
-    yield();
+    yield(); wdt_feed();
   }
   return (written == contentLength) ? Update.end() : false;
 }
 void downloadAndApplyFirmware(String targetVersion) {
-  HTTPClient http; http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  WiFiClientSecure client; prepare_tls_client(client);
+  HTTPClient http; http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); http.setConnectTimeout(5000); http.setTimeout(15000);
   String dynamicUrl = firmwareBaseUrl + targetVersion + firmwareFilename;
-  http.begin(dynamicUrl);
+  http.begin(client, dynamicUrl);
+  wdt_feed();
   int httpCode = http.GET();
   if (httpCode == HTTP_CODE_OK) {
     int contentLength = http.getSize();
@@ -421,39 +588,81 @@ void downloadAndApplyFirmware(String targetVersion) {
 // ============================================================
 // CLOUD SYNC LOGIC
 // ============================================================
-static bool upload_one(const char* key, float value, bool as_int, const char* ts) {
+#define SYNC_MAX_CONSECUTIVE_FAILS 3   // stop early when the network/server is down
+
+static bool upload_reading(const char* key, float value, bool as_int, const char* ts,
+                           const char* extra_key = nullptr, const char* extra_val = nullptr) {
   StaticJsonDocument<128> doc;
   if (as_int) doc[key] = (int)value; else doc[key] = value;
+  if (extra_key) doc[extra_key] = extra_val;
   doc["recorded_at"] = ts;
   return sendReadingToCloud(doc);
 }
-bool performHistoricalCloudSync() {
-  bool overallSuccess = true;
-  if (stored_bp_sys > 0 && stored_bp_dia > 0) {
-    StaticJsonDocument<128> sysDoc, diaDoc;
-    sysDoc["bp_value"] = stored_bp_sys; sysDoc["bp_type"] = "systolic"; diaDoc["bp_value"] = stored_bp_dia; diaDoc["bp_type"] = "diastolic";
-    if (!sendReadingToCloud(sysDoc) || !sendReadingToCloud(diaDoc)) overallSuccess = false;
-    if (stored_bp_hr > 0) {
-        StaticJsonDocument<128> bpHrDoc; bpHrDoc["heart_rate"] = stored_bp_hr; bpHrDoc["source"] = "bp_monitor"; 
-        if (!sendReadingToCloud(bpHrDoc)) overallSuccess = false;
-    }
-    if (overallSuccess) { stored_bp_sys = 0; stored_bp_dia = 0; stored_bp_hr = 0; }
-  }
-  for (int i = 0; i < queue_index; i++) {
-    HealthRecord &r = sync_queue[i]; if (!r.has_data) continue;
-    uint8_t needed = 0;
-    if (r.hr > 0) needed |= 1; if (r.temp > 0.0) needed |= 2; if (r.hum > 0) needed |= 4; if (r.spo2 > 0) needed |= 8;
-    if ((needed & 1) && !(r.sent_mask & 1)) { if (upload_one("heart_rate", r.hr, true, r.timestamp)) r.sent_mask |= 1; else overallSuccess = false; }
-    if ((needed & 2) && !(r.sent_mask & 2)) { if (upload_one("temp", r.temp, false, r.timestamp)) r.sent_mask |= 2; else overallSuccess = false; }
-    if ((needed & 4) && !(r.sent_mask & 4)) { if (upload_one("humidity", r.hum, true, r.timestamp)) r.sent_mask |= 4; else overallSuccess = false; }
-    if ((needed & 8) && !(r.sent_mask & 8)) { if (upload_one("spo2", r.spo2, true, r.timestamp)) r.sent_mask |= 8; else overallSuccess = false; }
-    if ((r.sent_mask & needed) == needed) r.has_data = false; 
-  }
-  int w = 0;
-  for (int r = 0; r < queue_index; r++) { if (sync_queue[r].has_data) { if (w != r) sync_queue[w] = sync_queue[r]; w++; } }
-  queue_index = w;
-  return overallSuccess;
+
+static uint8_t record_fields(const HealthRecord& r) {
+  uint8_t f = 0;
+  if (r.hr > 0) f |= REC_HR;
+  if (r.temp > 0.0f) f |= REC_TEMP;
+  if (r.hum > 0) f |= REC_HUM;
+  if (r.spo2 > 0) f |= REC_SPO2;
+  if (r.bp_sys > 0 && r.bp_dia > 0) f |= REC_BP_SYS | REC_BP_DIA;
+  if (r.bp_hr > 0) f |= REC_BP_HR;
+  return f;
 }
+
+static bool upload_field(const HealthRecord& r, uint8_t field, const char* ts) {
+  switch (field) {
+    case REC_HR:     return upload_reading("heart_rate", r.hr, true, ts);
+    case REC_TEMP:   return upload_reading("temp", r.temp, false, ts);
+    case REC_HUM:    return upload_reading("humidity", r.hum, true, ts);
+    case REC_SPO2:   return upload_reading("spo2", r.spo2, true, ts);
+    case REC_BP_SYS: return upload_reading("bp_value", r.bp_sys, true, ts, "bp_type", "systolic");
+    case REC_BP_DIA: return upload_reading("bp_value", r.bp_dia, true, ts, "bp_type", "diastolic");
+    case REC_BP_HR:  return upload_reading("heart_rate", r.bp_hr, true, ts, "source", "bp_monitor");
+    default:         return true;
+  }
+}
+
+// Uploads the queue. `pump` (may be null) runs between uploads: it keeps the UI
+// responsive and feeds the watchdog; returning false aborts the sync.
+// Returns true only if nothing is left pending.
+bool performHistoricalCloudSync(bool (*pump)()) {
+  bool aborted = false;
+  backfill_record_timestamps();
+  bool complete = true;
+  int consecutive_fails = 0;
+
+  for (int i = 0; i < pq.count && consecutive_fails < SYNC_MAX_CONSECUTIVE_FAILS && !aborted; i++) {
+    HealthRecord& r = pq.rec[i];
+    char ts[32];
+    if (!format_iso_timestamp(r.unix_time, ts, sizeof(ts))) { complete = false; continue; } // not dated yet
+
+    uint8_t todo = record_fields(r) & ~r.sent_mask;
+    for (uint8_t bit = 1; bit != 0 && todo != 0; bit <<= 1) {
+      if (!(todo & bit)) continue;
+      if (consecutive_fails >= SYNC_MAX_CONSECUTIVE_FAILS) break;
+      if (upload_field(r, bit, ts)) { r.sent_mask |= bit; consecutive_fails = 0; }
+      else { complete = false; consecutive_fails++; }
+      todo &= ~bit;
+      if (pump && !pump()) { aborted = true; break; }
+    }
+  }
+  if (consecutive_fails >= SYNC_MAX_CONSECUTIVE_FAILS || aborted) complete = false;
+
+  // Remove fully uploaded records
+  int w = 0;
+  for (int i = 0; i < pq.count; i++) {
+    uint8_t f = record_fields(pq.rec[i]);
+    if ((pq.rec[i].sent_mask & f) == f) continue;
+    if (w != i) pq.rec[w] = pq.rec[i];
+    w++;
+  }
+  pq.count = w;
+  cloudSessionClose();
+  return complete;
+}
+
+bool sync_pump() { wdt_feed(); if (power_state == PWR_ACTIVE) lvgl_service(); return true; }
 
 // ============================================================
 // BATTERY & CLOCK LOGIC
@@ -469,9 +678,11 @@ void update_battery() {
 }
 
 void update_clock_ui() {
-  RTC_Data t = readRTC();
+  RTC_Data current = readRTC();
+
   if (lv_scr_act() == ui_Screen1) {
-    lv_label_set_text_fmt(ui_time, "%02d:%02d", t.hour, t.minute); lv_label_set_text_fmt(ui_date, "%02d", t.day);
+    if (current.unixTime == 0) { lv_label_set_text(ui_time, "--:--"); lv_label_set_text(ui_date, "--"); }  // RTC not set yet
+    else { lv_label_set_text_fmt(ui_time, "%02d:%02d", current.hour, current.minute); lv_label_set_text_fmt(ui_date, "%02d", current.day); }
     if (stored_hr > 0) { lv_label_set_text_fmt(ui_lastHeartRate, "%d", stored_hr); lv_arc_set_value(ui_heartRateArc, stored_hr); }
     if (stored_spo2 > 0) { lv_label_set_text_fmt(ui_lastSpO2Value, SPO2_LABEL_FMT, stored_spo2); lv_arc_set_value(ui_spO2Arc, stored_spo2); }
     if (stored_temp != 0.0 || stored_hum != 0) { char temp_buf[10]; dtostrf(stored_temp, 4, 1, temp_buf); lv_label_set_text_fmt(ui_lastBodyTempValue, "%s°C", temp_buf); lv_label_set_text_fmt(ui_lastHumidityValue, "%d%%", stored_hum); }
@@ -489,7 +700,8 @@ void update_clock_ui() {
 bool sleep_inhibited() {
   return hr_state == MEASURING || temp_state == MEASURING || bp_state == MEASURING ||
          sync_state != SYNC_IDLE || trigger_ota_process || wifi_connecting ||
-         ma_stage != MA_IDLE || is_provisioning; // Prevents sleep during Wi-Fi setup
+         ma_stage != MA_IDLE || is_provisioning || // Prevents sleep during Wi-Fi setup
+         reboot_pending || pending_version_check;
 }
 
 void display_sleep() {
@@ -504,36 +716,72 @@ void display_wake() {
 }
 void wifi_force_off_for_idle() {
   if (is_wifi_on && sync_state == SYNC_IDLE && !is_provisioning) {
+    cloudSessionClose();
     WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF); is_wifi_on = false; wifi_connecting = false;
     lv_obj_clear_state(ui_wifiSwitch, LV_STATE_CHECKED);  
   }
 }
 void enter_idle() {
   if (power_state == PWR_IDLE) return;
-  if (toast_label != NULL) { lv_obj_del(toast_label); toast_label = NULL; }
+  hide_toast();
   wifi_force_off_for_idle();
   analogWrite(TFT_BL_PIN, 0); display_sleep();
   power_state = PWR_IDLE; is_screen_on = false; idle_start_time = millis();
 }
 void wake_to_active() {
   if (power_state == PWR_ACTIVE) return;
-  display_wake(); analogWrite(TFT_BL_PIN, map(current_brightness, 0, 100, 25, 255));
+  display_wake(); apply_brightness();
   power_state = PWR_ACTIVE; is_screen_on = true; last_activity_time = millis(); last_lv_tick = millis();
   lv_obj_invalidate(lv_scr_act()); update_clock_ui(); update_status_icons();
 }
-void final_sync_before_deep_sleep() {
-  if (queue_index == 0 && stored_bp_sys == 0) return;
-  if (g_wifi_ssid == "") return;
-  WiFi.mode(WIFI_STA); WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str());
-  unsigned long t = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t < 10000) delay(100);
-  if (WiFi.status() == WL_CONNECTED) { syncTimeRTC(); performHistoricalCloudSync(); }
-  WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF);
+// A press during the final sync must not be lost. The sync blocks for seconds at
+// a time, so the press is latched by an interrupt instead of being polled.
+static volatile bool button_irq_pressed = false;
+static void IRAM_ATTR button_irq() { button_irq_pressed = true; }
+
+static bool final_sync_pump() {               // false = button pressed, abort
+  wdt_feed();
+  return !button_irq_pressed && digitalRead(BUTTON_PIN) == HIGH;
 }
+
+// Uploads pending readings before deep sleep. Returns false if the user pressed
+// the button meanwhile, i.e. deep sleep should be cancelled.
+bool final_sync_before_deep_sleep() {
+  if (pq.count == 0 || g_wifi_ssid == "") return true;
+
+  button_irq_pressed = false;
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), button_irq, FALLING);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str());
+
+  unsigned long started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 10000UL && final_sync_pump()) {
+    delay(50);
+  }
+  if (WiFi.status() == WL_CONNECTED && final_sync_pump()) {
+    performHistoricalCloudSync(final_sync_pump);
+  }
+
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  detachInterrupt(digitalPinToInterrupt(BUTTON_PIN));
+  return final_sync_pump();
+}
+
+// The user pressed the button while we were preparing for deep sleep: go back
+// to Active instead, and swallow that press so loop() doesn't treat it as a new
+// "go to Idle" press.
+void cancel_deep_sleep() {
+  wake_to_active();
+  int level = digitalRead(BUTTON_PIN);
+  button_state = level; last_button_val = level; last_debounce = millis();
+}
+
 void enter_deep_sleep() {
-  stop_HEART(); if (bp_state == MEASURING) stop_BP(); hr_state = IDLE; temp_state = IDLE; bp_state = IDLE;
+  stop_HEART(); if (bp_state == MEASURING) stop_BP(); aht.cancel(); hr_state = IDLE; temp_state = IDLE; bp_state = IDLE;
 #if DEEP_SLEEP_FINAL_SYNC
-  final_sync_before_deep_sleep();
+  if (!final_sync_before_deep_sleep()) { cancel_deep_sleep(); return; }
 #endif
   WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF);
   analogWrite(TFT_BL_PIN, 0); display_sleep();
@@ -542,6 +790,8 @@ void enter_deep_sleep() {
   unsigned long t = millis(); while (digitalRead(BUTTON_PIN) == LOW && millis() - t < 3000) delay(10);  
   esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0); rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN); rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
+  // Let the monotonic clock continue across deep sleep (see init_persistent_queue)
+  pq.mono_at_sleep = mono_now_s(); pq.sys_at_sleep = (uint32_t)time(nullptr);
   Serial.flush(); esp_deep_sleep_start();
 }
 void light_sleep_ms(uint32_t ms) {
@@ -549,6 +799,7 @@ void light_sleep_ms(uint32_t ms) {
   gpio_wakeup_enable((gpio_num_t)BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup(); Serial.flush();
   esp_light_sleep_start();
+  woke_by_button = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO);
   gpio_wakeup_disable((gpio_num_t)BUTTON_PIN); esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO); esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
 }
 static uint32_t remaining_ms(unsigned long start, unsigned long period) { unsigned long el = millis() - start; return (el >= period) ? 0 : (uint32_t)(period - el); }
@@ -572,11 +823,16 @@ void idle_power_step() {
 // MAIN SETUP
 // ============================================================
 void setup() {
+  // Watch the loop task (setup() runs in it too). Re-initialising updates the
+  // core's default 5 s timeout.
+  esp_task_wdt_init(LOOP_WDT_TIMEOUT_S, true);
+  esp_task_wdt_add(NULL);
   gpio_deep_sleep_hold_dis(); gpio_hold_dis((gpio_num_t)TFT_BL_PIN); gpio_hold_dis((gpio_num_t)TFT_CS_PIN); gpio_hold_dis((gpio_num_t)TFT_RST_PIN);
   setCpuFrequencyMhz(ACTIVE_CPU_MHZ); Serial.begin(115200);
 
   esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
   if (wake_cause != ESP_SLEEP_WAKEUP_UNDEFINED) { rtc_gpio_deinit((gpio_num_t)BUTTON_PIN); }
+  init_persistent_queue(wake_cause);
 
   initDeviceCredentials(); 
   loadWiFiCredentials(); // Load dynamic Wi-Fi SSID/PASS from NVS
@@ -584,8 +840,15 @@ void setup() {
   pinMode(BUTTON_PIN, INPUT_PULLUP); last_button_val = digitalRead(BUTTON_PIN); button_state = last_button_val;
   pinMode(TFT_BL_PIN, OUTPUT); digitalWrite(TFT_BL_PIN, LOW);
 
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN); delay(100);
-  init_RTC(); init_AHT10(); init_BATTERY(); init_HEART(); stop_HEART(); 
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  delay(100);
+
+  init_RTC();
+
+  init_AHT10();
+  init_BATTERY();
+  init_HEART();
+  stop_HEART();
 
   tft.begin(); tft.setRotation(3); touch.begin();
   
@@ -620,7 +883,7 @@ void setup() {
 
   // Setup Portal UI Bindings
   if (ui_wifihotspotinstructions) {
-    lv_textarea_set_text(ui_wifihotspotinstructions, "1. Connect phone to\n'Smartwatch-Setup'\n\n2. Open browser to\n192.168.4.1\n\n3. Enter Home Wi-Fi");
+    lv_textarea_set_text(ui_wifihotspotinstructions, "Tap Start to open the\n'" PORTAL_AP_SSID "' hotspot.\n\nThe password will be\nshown here.");
   }
   if (ui_startButton) lv_obj_add_event_cb(ui_startButton, start_provisioning_cb, LV_EVENT_CLICKED, NULL);
   if (ui_cancelButton2) lv_obj_add_event_cb(ui_cancelButton2, cancel_provisioning_cb, LV_EVENT_CLICKED, NULL);
@@ -628,9 +891,11 @@ void setup() {
   // ADD THIS LINE FOR YOUR REBOOT BUTTON:
   if (ui_reboot_button) lv_obj_add_event_cb(ui_reboot_button, reboot_button_cb, LV_EVENT_CLICKED, NULL);
 
+  if (ui_Slider1) lv_slider_set_value(ui_Slider1, current_brightness, LV_ANIM_OFF);  // slider matches actual brightness
+
   update_battery(); update_clock_ui();            
   last_lv_tick = millis(); delay(40); lvgl_service(); delay(40); lvgl_service();
-  analogWrite(TFT_BL_PIN, map(current_brightness, 0, 100, 25, 255)); 
+  apply_brightness();
 
   last_activity_time = millis(); last_auto_measure = millis(); last_auto_sync = millis();
   esp_ota_mark_app_valid_cancel_rollback();
@@ -640,24 +905,33 @@ void setup() {
 // MAIN LOOP
 // ============================================================
 void loop() {
+  wdt_feed();
   if (power_state == PWR_ACTIVE) lvgl_service();   
 
   // Service the captive portal while provisioning is active
   serviceWiFiPortal();
 
-  // If the user submitted credentials, safely spin down the portal
+  // If the user submitted credentials, spin down the portal and connect
   if (pending_portal_stop) {
-    pending_portal_stop = false;
     stopWiFiProvisioningPortal();
     show_toast("Connecting to new Wi-Fi...");
+    wifi_connect_start();
   }
+  if (portalTimedOut()) {
+    stopWiFiProvisioningPortal();
+    show_toast("Hotspot timed out");
+  }
+
+  if (reboot_pending && millis() - reboot_requested_ms >= 1000) ESP.restart();
 
   int reading = digitalRead(BUTTON_PIN); 
   if (reading != last_button_val) last_debounce = millis();
   
-  if ((millis() - last_debounce) > 50) {
+  unsigned long debounce_ms = woke_by_button ? BUTTON_WAKE_DEBOUNCE_MS : BUTTON_DEBOUNCE_MS;
+  if ((millis() - last_debounce) > debounce_ms) {
     if (reading != button_state) {
       button_state = reading;
+      woke_by_button = false;     // fast debounce applies to the waking press only
       if (button_state == LOW) { 
         last_activity_time = millis(); 
         if (power_state == PWR_ACTIVE) enter_idle(); else wake_to_active();
@@ -669,36 +943,82 @@ void loop() {
   if (power_state == PWR_ACTIVE && !sleep_inhibited() && (millis() - last_activity_time > IDLE_TIMEOUT_MS)) enter_idle();
 
   if (is_wifi_on && wifi_connecting) {
-    if (WiFi.status() == WL_CONNECTED) { show_toast("Wi-Fi Connected!"); wifi_connecting = false; } 
-    else if (millis() - wifi_start_time > 8000) { show_toast("Cannot Connect Wi-Fi"); wifi_connecting = false; }
+      if (WiFi.status() == WL_CONNECTED) {
+          show_toast("Wi-Fi Connected!");
+          wifi_connecting = false;
+
+          // Request a new NTP update without waiting.
+          syncTimeRTC(true);
+      }
+      else if (millis() - wifi_start_time > 8000UL) {
+          show_toast("Cannot Connect Wi-Fi");
+          wifi_connecting = false;
+      }
+  }
+  // Process a completed NTP update.
+  // Returns immediately when there is nothing to process.
+  if (!is_provisioning) {
+      syncTimeRTC();
   }
 
   if (sync_state == SYNC_START) {
     if (g_wifi_ssid == "") {
       show_toast("No Wi-Fi setup!");
       sync_state = SYNC_IDLE;
+    } else if (is_provisioning) {
+      show_toast("Sync skipped: Wi-Fi setup active");
+      sync_state = SYNC_IDLE;
     } else {
       WiFi.mode(WIFI_STA);
-      WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str()); // Use dynamic credentials
+      if (WiFi.status() != WL_CONNECTED) {
+        WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str());
+      }
       sync_timer = millis();
       sync_state = SYNC_WAIT_WIFI;
     }
-  } 
+  }
   else if (sync_state == SYNC_WAIT_WIFI) {
     if (WiFi.status() == WL_CONNECTED) {
       show_toast("Syncing Time & Data...");
-      syncTimeRTC(); performHistoricalCloudSync(); 
-      sync_state = SYNC_EXECUTE; sync_timer = millis();
-    } else if (millis() - sync_timer > 10000) {
+      rtc_sync_baseline = rtcSyncCount;
+      syncTimeRTC(true);            // start a fresh background NTP request
+      sync_timer = millis();
+      sync_state = SYNC_EXECUTE;
+    }
+    else if (millis() - sync_timer >= 10000UL) {
       show_toast("Sync Failed: No Wi-Fi");
-      if (!is_wifi_on) { WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF); }
+      if (!is_wifi_on) {
+        WiFi.disconnect(true, true);
+        WiFi.mode(WIFI_OFF);
+      }
       sync_state = SYNC_IDLE;
     }
-  } 
+  }
   else if (sync_state == SYNC_EXECUTE) {
-    show_toast("Sync Complete!");
-    if (!is_wifi_on) { WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF); }
-    sync_state = SYNC_IDLE;
+    const bool rtcUpdated = rtcSyncCount != rtc_sync_baseline;
+    const bool rtcTimedOut = millis() - sync_timer >= 15000UL;
+
+    if (rtcUpdated || rtcTimedOut) {
+      const bool cloudOK = performHistoricalCloudSync(sync_pump);
+
+      if (!is_wifi_on) {
+        WiFi.disconnect(true, true);
+        WiFi.mode(WIFI_OFF);
+      }
+      sync_state = SYNC_IDLE;
+
+      if (!cloudOK) show_toast("Data sync incomplete");
+      else if (!rtcUpdated) show_toast("Data synced; time pending");
+      else show_toast("Sync Complete!");
+    }
+  }
+
+  // Firmware version check requested by Screen 8 (kept out of the LVGL callback)
+  if (pending_version_check) {
+    pending_version_check = false;
+    lvgl_service();                 // draw "Checking..." before blocking on HTTP
+    String latest = fetchLatestVersion();
+    lv_label_set_text(ui_latestVersionNumber, latest != "" ? latest.c_str() : "Error");
   }
 
   lv_obj_t* act_scr = lv_scr_act();
@@ -710,7 +1030,7 @@ void loop() {
       stop_BP(); bp_state = IDLE; set_button_state(ui_buttonBP, ui_StartMeasure4, false, 0x007E79, 0); lv_label_set_text(ui_sysLive, "--"); lv_label_set_text(ui_diaLive, "--"); lv_label_set_text(ui_heartRateLiveBP, "-- BPM");
     }
     else if (current_screen == ui_Screen5 && temp_state == MEASURING) {
-      temp_state = IDLE; set_button_state(ui_buttonTemp, ui_StartMeasure5, false, 0xB25100, 0); lv_label_set_text(ui_tempLive, "--"); lv_label_set_text(ui_humLive, "--");
+      aht.cancel(); temp_state = IDLE; set_button_state(ui_buttonTemp, ui_StartMeasure5, false, 0xB25100, 0); lv_label_set_text(ui_tempLive, "--"); lv_label_set_text(ui_humLive, "--");
     }
     if (is_hr_screen(current_screen) && !is_hr_screen(act_scr)) left_hr_screen_time = millis();
     if (current_screen == ui_Screen5) left_temp_screen_time = millis();
@@ -737,23 +1057,32 @@ void loop() {
   }
 
   if (temp_state == MEASURING) {
-    if (millis() - last_temp_poll > 2000) {
-      AHT10_Data clim = readAHT10();
-      bool is_fake_zero = (clim.temperature == 0.0 && clim.humidity == 0.0);
-      if (clim.temperature > -10.0 && clim.temperature < 80.0 && !is_fake_zero) { 
-        char temp_buf[10]; dtostrf(clim.temperature, 4, 1, temp_buf);
-        lv_label_set_text_fmt(ui_tempLive, "%s°C", temp_buf); lv_label_set_text_fmt(ui_humLive, "%d%%", (int)clim.humidity);
-        if (abs(clim.temperature - last_temp_val) <= 0.2) temp_stable_count++; else temp_stable_count = 0;
-        last_temp_val = clim.temperature;
+    // Non-blocking: trigger a conversion every 2 s, collect it ~80 ms later
+    if (!aht.busy() && millis() - last_temp_poll >= 2000) { aht.startMeasurement(); last_temp_poll = millis(); }
+    AHT10::Status st = aht.update();
+    if (st == AHT10::READY) {
+      float t = aht.temperature(), h = aht.humidity();
+      if (t > -10.0 && t < 80.0) { 
+        char temp_buf[10]; dtostrf(t, 4, 1, temp_buf);
+        lv_label_set_text_fmt(ui_tempLive, "%s°C", temp_buf); lv_label_set_text_fmt(ui_humLive, "%d%%", (int)h);
+        if (abs(t - last_temp_val) <= 0.2) temp_stable_count++; else temp_stable_count = 0;
+        last_temp_val = t;
         if (temp_stable_count >= 3) { 
-          stored_temp = clim.temperature; stored_hum = (int)clim.humidity; queue_record(0, stored_temp, stored_hum, 0);
+          stored_temp = t; stored_hum = (int)h; queue_record(0, stored_temp, stored_hum, 0);
           if (ma_stage == MA_TEMP) ma_temp_ok = true;
           temp_state = IDLE; set_button_state(ui_buttonTemp, ui_StartMeasure5, false, 0xB25100, 0); show_toast("Temp Updated!"); 
         }
       } else { temp_stable_count = 0; }
-      last_temp_poll = millis();
+    }
+    else if (st == AHT10::ERROR) {
+      temp_stable_count = 0;
+      if (!aht10_present()) {                      // sensor stopped answering: end cleanly
+        temp_state = IDLE; set_button_state(ui_buttonTemp, ui_StartMeasure5, false, 0xB25100, 0); lv_label_set_text(ui_tempLive, "--"); lv_label_set_text(ui_humLive, "--");
+        show_toast("Temp sensor error");
+      }
     }
     if (temp_state == MEASURING && millis() - temp_meas_start > 20000) { 
+      aht.cancel();
       temp_state = IDLE; set_button_state(ui_buttonTemp, ui_StartMeasure5, false, 0xB25100, 0); lv_label_set_text(ui_tempLive, "--"); lv_label_set_text(ui_humLive, "--");
       if (hr_state != MEASURING) show_toast("Temp Timeout");
     }
@@ -761,16 +1090,20 @@ void loop() {
 
   if (bp_state == MEASURING) {
     BP_Data bp = readBP();
-    if (bp.status == 's' || bp.status == 'w') bp_last_activity = millis(); 
+    // Only real UART traffic counts as activity ('n' = nothing received this pass)
+    if (bp.status == 's' || bp.status == 'w' || bp.status == 'f') { bp_last_activity = millis(); bp_link_seen = true; }
     else if (bp.status == 'v') { 
       stored_bp_sys = bp.sys; stored_bp_dia = bp.dia; stored_bp_hr = bp.heart; 
+      queue_bp_record(stored_bp_sys, stored_bp_dia, stored_bp_hr);
       stop_BP(); bp_state = COMPLETE; set_button_state(ui_buttonBP, ui_StartMeasure4, false, 0x007E79, 0);
       lv_label_set_text_fmt(ui_sysLive, "%d mmHg", stored_bp_sys); lv_label_set_text_fmt(ui_diaLive, "%d mmHg", stored_bp_dia); lv_label_set_text_fmt(ui_heartRateLiveBP, "%d BPM", stored_bp_hr);
     } 
     else if (bp.status == 'e' || bp.status == 'o') { 
       stop_BP(); bp_state = SENSOR_ERROR; set_button_state(ui_buttonBP, ui_StartMeasure4, false, 0x007E79, 0); lv_label_set_text(ui_sysLive, "--"); lv_label_set_text(ui_diaLive, "--"); lv_label_set_text(ui_heartRateLiveBP, "-- BPM"); show_toast("BP Error/Finished");
     }
-    if (bp_state == MEASURING && millis() - bp_last_activity > 10000) { 
+    // Silence for 10 s after the monitor started talking = link lost. Before the first
+    // byte the user may still be starting the cuff; BP_TIMEOUT_MS covers that case.
+    if (bp_state == MEASURING && bp_link_seen && millis() - bp_last_activity > 10000) { 
       stop_BP(); bp_state = SENSOR_ERROR; set_button_state(ui_buttonBP, ui_StartMeasure4, false, 0x007E79, 0); lv_label_set_text(ui_sysLive, "--"); lv_label_set_text(ui_diaLive, "--"); lv_label_set_text(ui_heartRateLiveBP, "-- BPM"); show_toast("BP Disconnected");
     }
     if (bp_state == MEASURING && millis() - bp_meas_start > BP_TIMEOUT_MS) {

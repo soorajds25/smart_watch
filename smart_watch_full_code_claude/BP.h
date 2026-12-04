@@ -6,12 +6,22 @@
 #define BP_RX_PIN 44 // Default RX pin near the USB-C port on ESP32-S3 Zero 
 #define BP_TX_PIN 43 // Default TX pin (unused, but mapped to board layout)
 
+// GPIO43/44 are UART0's default pins. If "USB CDC On Boot" is disabled, Serial
+// also runs on UART0 over these pins and collides with the BP monitor link.
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && !ARDUINO_USB_CDC_ON_BOOT
+#error "BP.h: Serial1 uses GPIO44/43 (UART0 pins). Set Tools > USB CDC On Boot > Enabled so Serial uses native USB."
+#endif
+
+#define BP_MAX_LINE 160 // longest log line kept; longer garbage is truncated
+
 // 1. Data Structure
 struct BP_Data {
   int sys;
   int dia;
   int heart; 
-  char status; // 'w'=waiting, 's'=start, 'f'=finished, 'e'=error, 'o'=off, 'v'=valid reading
+  // 'n'=no bytes received, 'w'=bytes received but no event, 's'=start,
+  // 'f'=finished pumping, 'e'=error, 'o'=off, 'v'=valid reading
+  char status;
 };
 
 // 2. Global state variables for the BP monitor
@@ -20,16 +30,21 @@ bool bp_expecting_result = false;
 
 // 3. Setup Function 
 inline bool init_BP() {
+  bp_currentLine = "";
+  bp_currentLine.reserve(BP_MAX_LINE);
+  bp_expecting_result = false;
+
   // Initialize Serial1 using the default hardware pins
   Serial1.begin(115200, SERIAL_8N1, BP_RX_PIN, BP_TX_PIN);
+  while (Serial1.available()) Serial1.read(); // drop stale bytes
   
   // Serial1.begin doesn't return a boolean, so if the board initializes, it's true.
   return true; 
 }
 
 // --- Helper Logic for Parsing (Internal to this file) ---
-inline BP_Data processMonitorData(String line) {
-  BP_Data result = {0, 0, 0, 'w'}; // Default state: waiting
+inline BP_Data processMonitorData(const String& line) {
+  BP_Data result = {0, 0, 0, 'w'}; // Default state: data seen, no event
 
   if (line.length() == 0) return result;
 
@@ -78,13 +93,14 @@ inline BP_Data processMonitorData(String line) {
   return result;
 }
 
-// 4. Read Function 
+// 4. Read Function (non-blocking)
 inline BP_Data readBP() {
-  BP_Data data = {0, 0, 0, 'w'}; // Start with waiting state
+  BP_Data data = {0, 0, 0, 'n'}; // nothing received yet
+  bool got_bytes = false;
 
-  // Read incoming data continuously without blocking
   while (Serial1.available()) {
     char c = Serial1.read();
+    got_bytes = true;
     
     if (c == '\n') {
       bp_currentLine.trim(); 
@@ -95,11 +111,12 @@ inline BP_Data readBP() {
       if (data.status != 'w') {
         return data;
       }
-    } else if (c != '\r') {
+    } else if (c != '\r' && bp_currentLine.length() < BP_MAX_LINE) {
       bp_currentLine += c; 
     }
   }
-  
+
+  if (got_bytes && data.status == 'n') data.status = 'w';
   return data;
 }
 

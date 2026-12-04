@@ -3,23 +3,31 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <time.h>
 #include <Wire.h>
-#include <RTClib.h>
+#include <time.h>
+#include <stdlib.h>
+#include <atomic>
+#include <esp_sntp.h>
+#include <PCF85263A.h>
 
-// NTP server details
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 19800;  // 5.5 hours offset for IST
-const int daylightOffset_sec = 0;  // No Daylight Savings
+#include "config.h"
 
-RTC_DS1307 rtc;
+static_assert(
+    
+    RTC_I2C_ADDR == 0x51,
+    "Set RTC_I2C_ADDR to 0x51 in config.h"
+);
 
-char daysOfTheWeek[7][12] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+PCF85263A rtc(Wire, RTC_I2C_ADDR);
 
-struct tm timeinfo;
-uint32_t lastSyncUnixTime = 0;  // Storing as unix time integer
+uint32_t lastSyncUnixTime = 0;
+uint32_t rtcSyncCount = 0;
 
-// 1. Data Structure
+bool rtcConnected = false;
+bool rtcNeedsSync = true;
+
+static std::atomic<bool> rtcNtpUpdatePending{false};
+
 struct RTC_Data {
     uint32_t unixTime;
     int hour;
@@ -30,173 +38,308 @@ struct RTC_Data {
     int year;
 };
 
-//Initialising the sensor
-inline bool init_RTC() {
-  if (!rtc.begin(&Wire)) {
-    Serial.println("Couldn't find RTC");
-    return false;
-  }
-  Serial.println("RTC connected");
-  return true;
+inline uint8_t rtcBCD(uint8_t value) {
+    return static_cast<uint8_t>(
+        ((value / 10) << 4) | (value % 10)
+    );
 }
 
-// 3. Read Function
-inline RTC_Data readRTC() {
-  RTC_Data data;
+inline bool rtcReadRegister(uint8_t reg, uint8_t& value) {
+    Wire.beginTransmission(RTC_I2C_ADDR);
+    Wire.write(reg);
 
-  DateTime now = rtc.now();
-
-  data.unixTime = now.unixtime();
-  data.hour = now.hour();
-  data.minute = now.minute();
-  data.second = now.second();
-  data.day = now.day();
-  data.month = now.month();
-  data.year = now.year();
-  return data;
-}
-
-
-// 4. Sync Function (Call ONLY when WiFi is connected)
-inline void syncTimeRTC() {
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-  if (!getLocalTime(&timeinfo)) {
-    Serial.println("Failed to obtain time");
-    return;
-  }
-  Serial.println("\nESP32 Time synchronized with NTP server.");
-
-  // Sync the RTC with the NTP time
-  rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-                      timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
-
-  // Record the exact time we synced
-  DateTime updatedTime = rtc.now();
-  lastSyncUnixTime = updatedTime.unixtime();
-}
-
-#endif
-
-
-
-
-
-
-
-
-
-
-
-
-//Original Example Code(TESTED and WORKING)
-/*
-  Rui Santos & Sara Santos - Random Nerd Tutorials
-  Complete project details at https://RandomNerdTutorials.com/esp32-ds1307-real-time-clock-rtc-arduino/
-  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files.  
-  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-*/
-//The clock synces with NTP every 1 hour
-/*
-#include <WiFi.h>
-#include <time.h>
-#include <Wire.h>      // Added Wire library for I2C communication
-#include <RTClib.h>
-
-// Define custom I2C pins for ESP32-S3
-#define I2C_SDA 11
-#define I2C_SCL 12
-
-// Enter your Wi-Fi credentials
-const char* ssid = "PHENIX-AX10";
-const char* password = "03323359065";
-
-// NTP server details
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;  // Offset for GMT in seconds
-const int daylightOffset_sec = 19800;  // Daylight savings time in seconds
-
-// RTC object (for DS1307 or DS3231)
-RTC_DS1307 rtc;  // Change to RTC_DS1307 for DS1307 module
-
-char daysOfTheWeek[7][12] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-
-// Global timeinfo struct and last sync timestamp
-struct tm timeinfo;
-unsigned long lastSyncMillis = 0;  // Last sync time in milliseconds
-
-void setup() {
-  Serial.begin(115200);
-  setupWiFi();
-
-  // Initialize I2C with custom ESP32-S3 pins
-  Wire.begin(I2C_SDA, I2C_SCL);
-
-  // Initialize RTC using the explicitly configured Wire
-  if (!rtc.begin(&Wire)) {
-    Serial.println("Couldn't find RTC");
-    while (1);
-  }
-
-  // Sync the RTC at startup
-  syncTime();
-}
-
-void loop() {
-  checkTimeAndSync();  // Check if 1 hour has passed and sync if necessary
-
-  // Get current time from RTC
-  DateTime now = rtc.now();
-
-  // Getting each time field in individual variables
-  String yearStr = String(now.year(), DEC);
-  String monthStr = (now.month() < 10 ? "0" : "") + String(now.month(), DEC);
-  String dayStr = (now.day() < 10 ? "0" : "") + String(now.day(), DEC);
-  String hourStr = (now.hour() < 10 ? "0" : "") + String(now.hour(), DEC);
-  String minuteStr = (now.minute() < 10 ? "0" : "") + String(now.minute(), DEC);
-  String secondStr = (now.second() < 10 ? "0" : "") + String(now.second(), DEC);
-  String dayOfWeek = daysOfTheWeek[now.dayOfTheWeek()];
-
-  // Complete time string
-  String formattedTime = dayOfWeek + ", " + yearStr + "-" + monthStr + "-" + dayStr + " " + hourStr + ":" + minuteStr + ":" + secondStr;
-
-  // Print the complete formatted time
-  Serial.println(formattedTime);
-
-  Serial.println();
-  delay(10000);
-}
-
-void setupWiFi() {
-    WiFi.begin(ssid, password);  // Connect to WiFi
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(500);
-        Serial.print(".");
+    if (Wire.endTransmission(false) != 0) {
+        return false;
     }
-    Serial.println("WiFi connected.");
+
+    if (Wire.requestFrom(
+            static_cast<uint8_t>(RTC_I2C_ADDR),
+            static_cast<uint8_t>(1)
+        ) != 1) {
+        return false;
+    }
+
+    if (!Wire.available()) {
+        return false;
+    }
+
+    value = static_cast<uint8_t>(Wire.read());
+    return true;
 }
 
-void syncTime() {
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);  // Configure time with NTP server
-  if (!getLocalTime(&timeinfo)) {
-    Serial.println("Failed to obtain time");
-    return;
-  }
-  Serial.println("\nESP32 Time synchronized with NTP server.");
-  Serial.print("Current time: ");
-  Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
-
-  // Sync the RTC with the NTP time
-  rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-                      timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
-
-  lastSyncMillis = millis();  // Record the last sync time in milliseconds
+inline void rtcNtpSyncCallback(struct timeval* tv) {
+    (void)tv;
+    rtcNtpUpdatePending.store(true);
 }
 
-void checkTimeAndSync() {
-  // Check if 1 hour has passed since the last sync (1 hour = 3600000 milliseconds)
-  if (millis() - lastSyncMillis >= 3600000) {
-    Serial.println("Synchronizing time with NTP...");
-    syncTime();
-  }
+inline bool init_RTC() {
+    setenv("TZ", "IST-5:30", 1);
+    tzset();
+
+    rtcConnected = false;
+    rtcNeedsSync = true;
+
+    if (!rtc.ping()) {
+        return false;
+    }
+
+    rtc.begin();
+
+    uint8_t oscillator = 0;
+    uint8_t functionReg = 0;
+
+    if (!rtcReadRegister(0x25, oscillator) ||
+        !rtcReadRegister(0x28, functionReg)) {
+        return false;
+    }
+
+    // Preserve your currently working crystal settings.
+    const uint8_t crystalLoad = 0x00;
+    const uint8_t crystalDrive = 0x08;
+
+    const bool modeChanged =
+        ((oscillator & 0x20) != 0) ||
+        ((functionReg & 0x10) != 0);
+
+    const uint8_t desiredOscillator =
+        static_cast<uint8_t>(
+            (oscillator & 0xD0) |
+            crystalLoad |
+            crystalDrive
+        );
+
+    const uint8_t desiredFunction =
+        static_cast<uint8_t>(functionReg & 0xE7);
+
+    // Avoid unnecessary configuration writes on subsequent boots.
+    if (oscillator != desiredOscillator) {
+        if (rtc.reg_w(
+                PCF85263A::Oscillator,
+                desiredOscillator
+            ) != 2) {
+            return false;
+        }
+    }
+
+    if (functionReg != desiredFunction) {
+        if (rtc.reg_w(
+                PCF85263A::Function,
+                desiredFunction
+            ) != 2) {
+            return false;
+        }
+    }
+
+    uint8_t seconds = 0;
+    uint8_t stop = 0;
+
+    if (!rtcReadRegister(0x01, seconds) ||
+        !rtcReadRegister(0x2E, stop)) {
+        return false;
+    }
+
+    rtcConnected = true;
+
+    rtcNeedsSync =
+        modeChanged ||
+        ((seconds & 0x80) != 0) ||
+        ((stop & 0x01) != 0);
+
+    return true;
 }
-*/
+
+inline RTC_Data readRTC() {
+    RTC_Data data = {};
+
+    if (!rtcConnected || rtcNeedsSync) {
+        return data;
+    }
+
+    uint8_t seconds = 0;
+    uint8_t stop = 0;
+
+    if (!rtcReadRegister(0x01, seconds) ||
+        !rtcReadRegister(0x2E, stop)) {
+        return data;
+    }
+
+    if ((seconds & 0x80) || (stop & 0x01)) {
+        rtcNeedsSync = true;
+        return data;
+    }
+
+    time_t epoch = rtc.time(nullptr);
+    struct tm local = {};
+
+    if (epoch < 0 ||
+        localtime_r(&epoch, &local) == nullptr ||
+        local.tm_year < 100 ||
+        local.tm_year > 199) {
+        return data;
+    }
+
+    data.unixTime = static_cast<uint32_t>(epoch);
+    data.hour = local.tm_hour;
+    data.minute = local.tm_min;
+    data.second = local.tm_sec;
+    data.day = local.tm_mday;
+    data.month = local.tm_mon + 1;
+    data.year = local.tm_year + 1900;
+
+    return data;
+}
+
+inline void syncTimeRTC(bool requestFreshNtp = false) {
+    static bool ntpStarted = false;
+    static bool attemptedWrite = false;
+    static uint32_t lastAttemptMs = 0;
+
+    if (!ntpStarted || requestFreshNtp) {
+        if (WiFi.status() != WL_CONNECTED) {
+            return;
+        }
+
+        rtcNtpUpdatePending.store(false);
+
+        sntp_set_time_sync_notification_cb(
+            rtcNtpSyncCallback
+        );
+
+        configTzTime(
+            "IST-5:30",
+            "pool.ntp.org",
+            "time.google.com",
+            "time.cloudflare.com"
+        );
+
+        ntpStarted = true;
+        attemptedWrite = false;
+        return;
+    }
+
+    if (!rtcNtpUpdatePending.load()) {
+        return;
+    }
+
+    const uint32_t nowMs = millis();
+
+    if (attemptedWrite &&
+        static_cast<uint32_t>(nowMs - lastAttemptMs) < 5000UL) {
+        return;
+    }
+
+    attemptedWrite = true;
+    lastAttemptMs = nowMs;
+
+    if (!rtcNtpUpdatePending.exchange(false)) {
+        return;
+    }
+
+    time_t epoch = time(nullptr);
+    struct tm ntpTime = {};
+
+    if (localtime_r(&epoch, &ntpTime) == nullptr ||
+        ntpTime.tm_year < 100 ||
+        ntpTime.tm_year > 199) {
+        rtcNtpUpdatePending.store(true);
+        return;
+    }
+
+    uint8_t oscillator = 0;
+    uint8_t functionReg = 0;
+
+    if (!rtcReadRegister(0x25, oscillator) ||
+        !rtcReadRegister(0x28, functionReg)) {
+        rtcNtpUpdatePending.store(true);
+        return;
+    }
+
+    rtcConnected = true;
+
+    const uint8_t desiredOscillator =
+        static_cast<uint8_t>(oscillator & 0xDF);
+
+    const uint8_t desiredFunction =
+        static_cast<uint8_t>(functionReg & 0xE7);
+
+    if (oscillator != desiredOscillator) {
+        if (rtc.reg_w(
+                PCF85263A::Oscillator,
+                desiredOscillator
+            ) != 2) {
+            rtcNtpUpdatePending.store(true);
+            return;
+        }
+    }
+
+    if (functionReg != desiredFunction) {
+        if (rtc.reg_w(
+                PCF85263A::Function,
+                desiredFunction
+            ) != 2) {
+            rtcNtpUpdatePending.store(true);
+            return;
+        }
+    }
+
+    epoch = time(nullptr);
+
+    if (localtime_r(&epoch, &ntpTime) == nullptr ||
+        ntpTime.tm_year < 100 ||
+        ntpTime.tm_year > 199) {
+        rtcNtpUpdatePending.store(true);
+        return;
+    }
+
+    uint8_t payload[10] = {
+        0x01,                         // STOP
+        0xA4,                         // Clear prescaler
+        0x00,                         // Hundredths
+        rtcBCD(ntpTime.tm_sec),
+        rtcBCD(ntpTime.tm_min),
+        rtcBCD(ntpTime.tm_hour),
+        rtcBCD(ntpTime.tm_mday),
+        rtcBCD(ntpTime.tm_wday),
+        rtcBCD(ntpTime.tm_mon + 1),
+        rtcBCD(ntpTime.tm_year - 100)
+    };
+
+    rtcNeedsSync = true;
+
+    const int calendarResult = rtc.reg_w(
+        PCF85263A::Stop_enable,
+        payload,
+        sizeof(payload)
+    );
+
+    // Always attempt to release STOP.
+    const int startResult = rtc.reg_w(
+        PCF85263A::Stop_enable,
+        static_cast<uint8_t>(0x00)
+    );
+
+    if (calendarResult != 11 || startResult != 2) {
+        rtcNtpUpdatePending.store(true);
+        return;
+    }
+
+    uint8_t seconds = 0;
+    uint8_t stop = 0;
+
+    if (!rtcReadRegister(0x01, seconds) ||
+        !rtcReadRegister(0x2E, stop)) {
+        rtcNtpUpdatePending.store(true);
+        return;
+    }
+
+    if ((seconds & 0x80) || (stop & 0x01)) {
+        rtcNtpUpdatePending.store(true);
+        return;
+    }
+
+    rtcNeedsSync = false;
+    lastSyncUnixTime = static_cast<uint32_t>(epoch);
+    ++rtcSyncCount;
+}
+
+#endif // RTC_H

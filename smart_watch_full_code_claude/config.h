@@ -37,16 +37,13 @@
 #define AHT10_I2C_ADDR 0x38 // AHT10 Temp/Humidity Sensor
 #define EEPROM_I2C_ADDR 0x50 // DS1307 Attached EEPROM
 #define MAX30100_I2C_ADDR 0x57 // SpO2 & Heart Rate Sensor
-#define RTC_I2C_ADDR 0x68 // DS1307 RTC
+#define RTC_I2C_ADDR 0x51 // PCF85263AT
 
 // ==========================================
 // 3. NETWORK & CLOUD CONFIGURATION
 // ==========================================
-// Use extern for credentials so they can be defined securely in a .cpp file 
-// or loaded dynamically via Preferences (NVS) later.
-extern const char* WIFI_SSID = "PHENIX-AX10";
-extern const char* WIFI_PASS = "03323359065";
-
+// Wi-Fi credentials are entered through the setup hotspot (wifi_portal.h) and
+// stored in NVS. The device token lives in secrets.h (git-ignored).
 
 #define VERCEL_API_URL "https://patient-health-monitoring-pi.vercel.app/api/entry"
 #define VERCEL_API_KEY "your_auth_token_here"
@@ -73,6 +70,6 @@ extern const char* WIFI_PASS = "03323359065";
 #define BATT_MIN_VOLTAGE 3.2f
 
 // Display Settings
-#define DEFAULT_BRIGHTNESS   128  // PWM value 0-255
+#define DEFAULT_BRIGHTNESS   80   // percent 0-100 (same scale as the brightness slider)
 
 #endif // CONFIG_H
