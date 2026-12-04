@@ -18,6 +18,7 @@
 #include "esp_task_wdt.h"
 
 #include "config.h" 
+#include "debug.h"
 #include "ota.h"
 #include "wifi_portal.h"  // <--- NEW: Captive Portal Module
 #include "api_sync.h"
@@ -101,6 +102,7 @@ unsigned long last_debounce = 0;
 // Still long enough to reject brief glitches/noise on the line.
 #define BUTTON_WAKE_DEBOUNCE_MS  15
 bool woke_by_button = false;      // last light-sleep wake came from the button
+bool loop_stall_skip = true;      // debug: skip one stall measurement (after sleep/boot)
 
 lv_obj_t* current_screen = NULL;
 unsigned long left_hr_screen_time = 0, left_temp_screen_time = 0;
@@ -697,6 +699,21 @@ void update_clock_ui() {
 // ============================================================
 // POWER MANAGEMENT
 // ============================================================
+// Human-readable reason sleep is blocked (debug); "" if not blocked
+const char* sleep_inhibit_reason() {
+  if (hr_state == MEASURING) return "HR measuring";
+  if (temp_state == MEASURING) return "temp measuring";
+  if (bp_state == MEASURING) return "BP measuring";
+  if (sync_state != SYNC_IDLE) return "cloud sync";
+  if (trigger_ota_process) return "OTA";
+  if (wifi_connecting) return "Wi-Fi connecting";
+  if (ma_stage != MA_IDLE) return "Measure All";
+  if (is_provisioning) return "setup hotspot";
+  if (reboot_pending) return "reboot pending";
+  if (pending_version_check) return "version check";
+  return "";
+}
+
 bool sleep_inhibited() {
   return hr_state == MEASURING || temp_state == MEASURING || bp_state == MEASURING ||
          sync_state != SYNC_IDLE || trigger_ota_process || wifi_connecting ||
@@ -727,9 +744,12 @@ void enter_idle() {
   wifi_force_off_for_idle();
   analogWrite(TFT_BL_PIN, 0); display_sleep();
   power_state = PWR_IDLE; is_screen_on = false; idle_start_time = millis();
+  PWR_LOG("ACTIVE -> IDLE (screen off). Deep sleep in %lu s%s", DEEP_SLEEP_TIMEOUT_MS / 1000,
+          continuous_measuring ? " - NO: continuous measuring is ON" : "");
 }
 void wake_to_active() {
   if (power_state == PWR_ACTIVE) return;
+  PWR_LOG("IDLE -> ACTIVE (screen on), was idle %lu ms", millis() - idle_start_time);
   display_wake(); apply_brightness();
   power_state = PWR_ACTIVE; is_screen_on = true; last_activity_time = millis(); last_lv_tick = millis();
   lv_obj_invalidate(lv_scr_act()); update_clock_ui(); update_status_icons();
@@ -773,6 +793,7 @@ bool final_sync_before_deep_sleep() {
 // to Active instead, and swallow that press so loop() doesn't treat it as a new
 // "go to Idle" press.
 void cancel_deep_sleep() {
+  PWR_LOG("deep sleep CANCELLED by button press");
   wake_to_active();
   int level = digitalRead(BUTTON_PIN);
   button_state = level; last_button_val = level; last_debounce = millis();
@@ -792,20 +813,30 @@ void enter_deep_sleep() {
   esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0); rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN); rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
   // Let the monotonic clock continue across deep sleep (see init_persistent_queue)
   pq.mono_at_sleep = mono_now_s(); pq.sys_at_sleep = (uint32_t)time(nullptr);
-  Serial.flush(); esp_deep_sleep_start();
+  PWR_LOG("entering DEEP SLEEP (queue=%d records). Press button to wake (reboots).", (int)pq.count);
+  serial_flush_bounded(); esp_deep_sleep_start();   // NOT Serial.flush(): can hang forever
 }
 void light_sleep_ms(uint32_t ms) {
   esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
   gpio_wakeup_enable((gpio_num_t)BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
-  esp_sleep_enable_gpio_wakeup(); Serial.flush();
+  esp_sleep_enable_gpio_wakeup();
+  PWR_LOG("light sleep for up to %lu ms", (unsigned long)ms);
+  serial_flush_bounded();         // NOT Serial.flush(): it can hang forever (core 2.0.12 HWCDC)
+  uint32_t t0 = millis();
   esp_light_sleep_start();
   woke_by_button = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO);
+  PWR_LOG("light sleep ended after %lu ms, cause=%s, button=%s", (unsigned long)(millis() - t0),
+          woke_by_button ? "BUTTON" : "timer", digitalRead(BUTTON_PIN) == LOW ? "LOW(pressed)" : "HIGH");
+  loop_stall_skip = true;
   gpio_wakeup_disable((gpio_num_t)BUTTON_PIN); esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO); esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
 }
 static uint32_t remaining_ms(unsigned long start, unsigned long period) { unsigned long el = millis() - start; return (el >= period) ? 0 : (uint32_t)(period - el); }
 void idle_power_step() {
   wifi_force_off_for_idle();
   if (sleep_inhibited() || button_state == LOW || digitalRead(BUTTON_PIN) != button_state) { delay(5); return; }
+#if DEBUG_NO_SLEEP
+  delay(5); return;               // debug: stay awake so USB serial keeps working
+#endif
   uint32_t next = 0xFFFFFFFFUL;
 #if DEEP_SLEEP_ENABLED
   if (!continuous_measuring) {
@@ -817,6 +848,42 @@ void idle_power_step() {
   if (continuous_measuring) { uint32_t m = remaining_ms(last_auto_measure, AUTO_MEASURE_INTERVAL_MINUTES * 60000UL); if (m < next) next = m; }
   if (next < 20) { delay(5); return; }
   light_sleep_ms(next + 5);   
+}
+
+// ============================================================
+// DEBUG SERIAL COMMANDS  (type a letter in Serial Monitor + Enter)
+// ============================================================
+void debug_print_button_status() {
+  Serial.println(F("----------- BUTTON / POWER -----------"));
+  Serial.printf("GPIO%d raw=%s debounced=%s woke_by_button=%d\n", BUTTON_PIN,
+                digitalRead(BUTTON_PIN) == LOW ? "LOW" : "HIGH", button_state == LOW ? "LOW" : "HIGH", woke_by_button);
+  Serial.printf("power=%s screen=%s brightness=%d%%\n", power_state == PWR_ACTIVE ? "ACTIVE" : "IDLE",
+                is_screen_on ? "on" : "off", current_brightness);
+  Serial.printf("last activity %lu ms ago (idle after %lu ms)\n", millis() - last_activity_time, IDLE_TIMEOUT_MS);
+  if (power_state == PWR_IDLE)
+    Serial.printf("idle for %lu ms (deep sleep after %lu ms, continuous=%d)\n", millis() - idle_start_time, DEEP_SLEEP_TIMEOUT_MS, continuous_measuring);
+  const char* r = sleep_inhibit_reason();
+  Serial.printf("sleep blocked by: %s\n", *r ? r : "nothing");
+  Serial.printf("DEBUG_NO_SLEEP=%d DEEP_SLEEP_ENABLED=%d\n", DEBUG_NO_SLEEP, DEEP_SLEEP_ENABLED);
+  Serial.println(F("--------------------------------------"));
+}
+
+void debug_serial_commands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case 'r': case 'R': rtcDebugDump(); break;
+      case 'b': case 'B': debug_print_button_status(); break;
+      case 'n': case 'N':
+        if (sync_state == SYNC_IDLE) { sync_state = SYNC_START; Serial.println("Sync started (Wi-Fi + NTP + upload)"); }
+        else Serial.println("Sync already running");
+        break;
+      case 'h': case 'H': case '?':
+        Serial.println("Commands: r=RTC dump  b=button/power status  n=start sync (NTP+upload)  h=help");
+        break;
+      default: break;   // ignore newlines etc.
+    }
+  }
 }
 
 // ============================================================
@@ -833,6 +900,9 @@ void setup() {
   esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
   if (wake_cause != ESP_SLEEP_WAKEUP_UNDEFINED) { rtc_gpio_deinit((gpio_num_t)BUTTON_PIN); }
   init_persistent_queue(wake_cause);
+  PWR_LOG("BOOT: wake cause=%d (%s), button=%s, queue=%d records", (int)wake_cause,
+          wake_cause == ESP_SLEEP_WAKEUP_EXT0 ? "button, from deep sleep" : wake_cause == ESP_SLEEP_WAKEUP_UNDEFINED ? "power-on/reset" : "other",
+          digitalRead(BUTTON_PIN) == LOW ? "LOW(pressed)" : "HIGH", (int)pq.count);
 
   initDeviceCredentials(); 
   loadWiFiCredentials(); // Load dynamic Wi-Fi SSID/PASS from NVS
@@ -906,6 +976,19 @@ void setup() {
 // ============================================================
 void loop() {
   wdt_feed();
+#if DEBUG_BUTTON
+  {   // loop stall detector: button presses during a stall are missed
+    static uint32_t last_loop_ms = 0;
+    uint32_t now = millis();
+    if (!loop_stall_skip && last_loop_ms && now - last_loop_ms > 250)
+      PWR_LOG("loop BLOCKED for %lu ms (button presses during this time are missed)", (unsigned long)(now - last_loop_ms));
+    loop_stall_skip = false;
+    last_loop_ms = now;
+  }
+#endif
+#if DEBUG_RTC || DEBUG_BUTTON
+  debug_serial_commands();
+#endif
   if (power_state == PWR_ACTIVE) lvgl_service();   
 
   // Service the captive portal while provisioning is active
@@ -925,7 +1008,10 @@ void loop() {
   if (reboot_pending && millis() - reboot_requested_ms >= 1000) ESP.restart();
 
   int reading = digitalRead(BUTTON_PIN); 
-  if (reading != last_button_val) last_debounce = millis();
+  if (reading != last_button_val) {
+    last_debounce = millis();
+    BTN_LOG("raw %s", reading == LOW ? "LOW  (contact closed)" : "HIGH (contact open)");
+  }
   
   unsigned long debounce_ms = woke_by_button ? BUTTON_WAKE_DEBOUNCE_MS : BUTTON_DEBOUNCE_MS;
   if ((millis() - last_debounce) > debounce_ms) {
@@ -933,14 +1019,31 @@ void loop() {
       button_state = reading;
       woke_by_button = false;     // fast debounce applies to the waking press only
       if (button_state == LOW) { 
+        BTN_LOG("PRESS accepted (debounce %lu ms) in state %s -> %s", debounce_ms,
+                power_state == PWR_ACTIVE ? "ACTIVE" : "IDLE", power_state == PWR_ACTIVE ? "screen OFF" : "screen ON");
         last_activity_time = millis(); 
         if (power_state == PWR_ACTIVE) enter_idle(); else wake_to_active();
+      } else {
+        BTN_LOG("release accepted");
       }
     }
   }
   last_button_val = reading;
 
-  if (power_state == PWR_ACTIVE && !sleep_inhibited() && (millis() - last_activity_time > IDLE_TIMEOUT_MS)) enter_idle();
+  if (power_state == PWR_ACTIVE && !sleep_inhibited() && (millis() - last_activity_time > IDLE_TIMEOUT_MS)) {
+    PWR_LOG("no touch/button for %lu s -> going idle", IDLE_TIMEOUT_MS / 1000);
+    enter_idle();
+  }
+#if DEBUG_BUTTON
+  {   // log when the reason sleep is blocked changes
+    static const char* last_reason = "";
+    const char* r = sleep_inhibit_reason();
+    if (strcmp(r, last_reason) != 0) {
+      if (*r) PWR_LOG("sleep/idle BLOCKED by: %s", r); else PWR_LOG("sleep/idle no longer blocked");
+      last_reason = r;
+    }
+  }
+#endif
 
   if (is_wifi_on && wifi_connecting) {
       if (WiFi.status() == WL_CONNECTED) {

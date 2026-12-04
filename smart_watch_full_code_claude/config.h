@@ -69,6 +69,16 @@
 #define BATT_MAX_VOLTAGE 4.2f
 #define BATT_MIN_VOLTAGE 3.2f
 
+// ==========================================
+// 5. DEBUG (Serial Monitor @ 115200)
+// ==========================================
+#define DEBUG_RTC       1   // RTC init, NTP sync steps, time source changes, register dumps
+#define DEBUG_BUTTON    1   // raw/debounced button edges, power-state changes, sleep, loop stalls
+// USB serial drops out during light/deep sleep, so logs from Idle get lost.
+// 1 = never light/deep sleep (screen still turns off) so the log stays live.
+#define DEBUG_NO_SLEEP  0
+// Serial commands (type a letter + Enter): h=help r=RTC dump b=button/power status n=start sync
+
 // Display Settings
 #define DEFAULT_BRIGHTNESS   0    // percent 0-100 (same scale as the brightness slider); 0 = dimmest, still visible (PWM 25/255)
 
