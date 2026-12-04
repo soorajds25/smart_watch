@@ -88,6 +88,40 @@ inline bool rtcReadRegister(uint8_t reg, uint8_t& value) {
     return true;
 }
 
+// Read the calendar (registers 0x01-0x07) and convert to epoch (local time).
+// Replaces the library's rtc.time(), which decodes the registers without
+// masking the status bits: bit 7 of Minutes (EMON) or Seconds (OS) set turns
+// e.g. 17:47 (0x47 | 0x80 = 0xC7) into 17:00 + 127 min = 19:07.
+// Returns 0 if the I2C read fails.
+inline uint8_t rtcFromBCD(uint8_t v) { return static_cast<uint8_t>((v >> 4) * 10 + (v & 0x0F)); }
+
+inline time_t rtcReadCalendar() {
+    Wire.beginTransmission(RTC_I2C_ADDR);
+    Wire.write(static_cast<uint8_t>(0x01));
+    if (Wire.endTransmission(false) != 0) return 0;
+    if (Wire.requestFrom(static_cast<uint8_t>(RTC_I2C_ADDR), static_cast<uint8_t>(7)) != 7) return 0;
+    uint8_t r[7];
+    for (uint8_t i = 0; i < 7; i++) r[i] = static_cast<uint8_t>(Wire.read());
+
+#if DEBUG_RTC
+    static bool flagsLogged = false;
+    if (!flagsLogged && ((r[0] & 0x80) || (r[1] & 0x80) || (r[2] & 0xC0))) {
+        flagsLogged = true;
+        RTC_LOG("read: status bits set in time registers (sec=0x%02X min=0x%02X hour=0x%02X) - masked", r[0], r[1], r[2]);
+    }
+#endif
+
+    struct tm t = {};
+    t.tm_sec   = rtcFromBCD(r[0] & 0x7F);   // bit 7 = OS flag
+    t.tm_min   = rtcFromBCD(r[1] & 0x7F);   // bit 7 = EMON
+    t.tm_hour  = rtcFromBCD(r[2] & 0x3F);   // 24-hour mode
+    t.tm_mday  = rtcFromBCD(r[3] & 0x3F);
+    t.tm_mon   = rtcFromBCD(r[5] & 0x1F) - 1;
+    t.tm_year  = rtcFromBCD(r[6]) + 100;
+    t.tm_isdst = 0;
+    return mktime(&t);
+}
+
 inline void rtcNtpSyncCallback(struct timeval* tv) {
     (void)tv;
     rtcNtpReplyMs.store(millis());   // no Serial here: runs in the lwIP task
@@ -189,7 +223,7 @@ inline bool init_RTC() {
         char buf[32];
         RTC_LOG("init: OS flag=%d STOP=%d modeChanged=%d -> %s", (seconds & 0x80) ? 1 : 0, stop & 0x01, modeChanged ? 1 : 0,
                 rtcNeedsSync ? "time INVALID, needs NTP sync" : "time valid");
-        if (!rtcNeedsSync) RTC_LOG("init: RTC time = %s", rtcFormatEpoch(rtc.time(nullptr), buf, sizeof(buf)));
+        if (!rtcNeedsSync) RTC_LOG("init: RTC time = %s", rtcFormatEpoch(rtcReadCalendar(), buf, sizeof(buf)));
     }
 #endif
     return true;
@@ -244,7 +278,7 @@ inline RTC_Data readRTC() {
                 rtcNeedsSync = true;         // oscillator stopped: RTC time is invalid
                 why = "oscillator stopped";
             } else {
-                time_t e = rtc.time(nullptr);
+                time_t e = rtcReadCalendar();
                 RTC_Data data = rtcDataFromEpoch(e);
                 if (data.unixTime != 0) { rtcNoteSource('R', "RTC valid"); return data; }
                 RTC_LOG("read: RTC date implausible (epoch %ld)", (long)e);
@@ -478,7 +512,8 @@ inline void rtcDebugDump() {
         Serial.printf("decoded : 20%02X-%02X-%02X %02X:%02X:%02X.%02X wday=%X  OSflag=%d STOP=%d 12h=%d\n",
                       r[7], r[6] & 0x1F, r[4] & 0x3F, r[3] & 0x3F, r[2] & 0x7F, r[1] & 0x7F, r[0], r[5] & 0x07,
                       (r[1] & 0x80) ? 1 : 0, stp & 0x01, (osc & 0x20) ? 1 : 0);
-        Serial.printf("rtc.time(): %s\n", rtcFormatEpoch(rtc.time(nullptr), buf, sizeof(buf)));
+        Serial.printf("calendar  : %s (masked, used by the watch)\n", rtcFormatEpoch(rtcReadCalendar(), buf, sizeof(buf)));
+        Serial.printf("rtc.time(): %s (library, unmasked)\n", rtcFormatEpoch(rtc.time(nullptr), buf, sizeof(buf)));
     }
     Serial.printf("system time: %s\n", rtcFormatEpoch(time(nullptr), buf, sizeof(buf)));
     Serial.printf("last sync  : %s\n", lastSyncUnixTime ? rtcFormatEpoch(lastSyncUnixTime, buf, sizeof(buf)) : "never (this boot)");

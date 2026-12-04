@@ -65,6 +65,13 @@
 #define DEEP_SLEEP_TIMEOUT_MS     180000UL    // ADDITIONAL time in Idle before deep sleep (3 min); ignored while Continuous Measuring is ON
 #define DEEP_SLEEP_FINAL_SYNC     1           // 1 = try one cloud sync (up to 10 s) before deep sleep
 
+// Low-battery protection. Wi-Fi transmit peaks (>300 mA) can pull a small,
+// low LiPo below the brownout threshold and reset the watch mid-sync or
+// mid-update. Below these levels (and not charging) the watch skips them;
+// queued readings simply wait for the next sync.
+#define LOW_BATTERY_SYNC_PERCENT  20   // cloud sync, incl. the final sync before deep sleep (~3.55 V)
+#define OTA_MIN_BATTERY_PERCENT   30   // firmware update download
+
 // Battery Calibration (Adjust based on your voltage divider resistors)
 #define BATT_MAX_VOLTAGE 4.2f
 #define BATT_MIN_VOLTAGE 3.2f

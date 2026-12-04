@@ -30,7 +30,7 @@
 
   <rect x="720" y="150" width="240" height="140" rx="16" fill="#E8F0FE" stroke="#4A72C4" stroke-width="2"/>
   <text x="840" y="180" text-anchor="middle" class="t">DEEP SLEEP</text>
-  <text x="840" y="204" text-anchor="middle" class="s">CPU + RAM off, few uA</text>
+  <text x="840" y="204" text-anchor="middle" class="s">CPU + RAM off, touch standby</text>
   <text x="840" y="222" text-anchor="middle" class="s">RTC memory kept (queue,</text>
   <text x="840" y="240" text-anchor="middle" class="s">last readings); external RTC</text>
   <text x="840" y="258" text-anchor="middle" class="s">keeps time; no timers run</text>
@@ -51,7 +51,7 @@
   <text x="660" y="56" text-anchor="middle" class="eb">3 more min in IDLE</text>
   <text x="660" y="72" text-anchor="middle" class="e">Continuous Measuring OFF,</text>
   <text x="660" y="88" text-anchor="middle" class="e">nothing blocking sleep;</text>
-  <text x="660" y="104" text-anchor="middle" class="e">final sync first (if queued)</text>
+  <text x="660" y="104" text-anchor="middle" class="e">final sync first (if queued, battery &gt;= 20%)</text>
 
   <!-- DEEP -> ACTIVE -->
   <path class="ln" d="M760,290 C760,490 160,490 160,294"/>

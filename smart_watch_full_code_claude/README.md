@@ -51,19 +51,42 @@ Firmware for an ESP32-S3 health watch with a round 240×240 touch display. It me
 
 ## Hardware
 
+### Parts used
+
+| Part | Key specs |
+|---|---|
+| **Waveshare ESP32-S3 Mini development board** | ESP32-S3FH4R2: dual-core up to 240 MHz (run at 80 MHz), **4 MB flash, 2 MB PSRAM**, 2.4 GHz Wi-Fi, Bluetooth 5 (LE), native USB |
+| **Waveshare 1.28inch Round LCD Display Module with Touch** | 240×240 IPS, GC9A01 display driver (SPI), CST816S capacitive touch (I2C) |
+| **WLY602030 LiPo battery** | 3.7 V nominal (4.2 V full), 300 mAh, 1S |
+| MAX30102, AHT10, PCF85263A, external BP monitor | see the wiring table below |
+
+### Wiring
+
 | Part | Interface | Pins / address |
 |---|---|---|
-| ESP32-S3 (e.g. ESP32-S3-Zero, 4 MB flash) | – | – |
-| GC9A01 240×240 round display | SPI | MOSI 7, SCLK 9, CS 5, DC 4, RST 6, backlight PWM 2 |
-| CST816S touch controller | I2C + INT | 0x15, INT 13, RST 8 |
+| ESP32-S3 Mini (ESP32-S3FH4R2) | – | – |
+| GC9A01 240×240 round display (Waveshare 1.28") | SPI | MOSI 7, SCLK 9, CS 5, DC 4, RST 6, backlight PWM 2 |
+| CST816S touch controller (on the display module) | I2C + INT | 0x15, INT 13, RST 8 |
 | MAX30102 heart rate / SpO2 | I2C | 0x57 |
 | AHT10 temperature / humidity | I2C | 0x38 |
 | PCF85263A real-time clock | I2C | 0x51 |
 | BP monitor (external) | UART (Serial1) | RX 44 (TX 43 unused), 115200 baud |
-| LiPo battery | ADC via 10 kΩ / 15 kΩ divider | GPIO 3 |
+| LiPo battery (WLY602030, 300 mAh) | ADC via 10 kΩ / 15 kΩ divider | GPIO 3 |
 | Push button | GPIO to GND, internal pull-up | GPIO 1 (also the deep-sleep wake pin) |
 
 All I2C devices share one bus: **SDA GPIO 11, SCL GPIO 12**. Pins are defined in [`config.h`](config.h). Display pins must also be set in TFT_eSPI's `User_Setup.h` (see below).
+
+### Notes on these parts
+
+- **Flash and PSRAM:** the 4 MB flash is why the *Minimal SPIFFS (1.9MB APP with OTA)* partition is required: two 1.9 MB app slots for OTA. The 2 MB PSRAM is **not used** by the firmware; everything fits in internal RAM (about 129 KB of 320 KB).
+- **Small battery, high Wi-Fi peaks:** Wi-Fi transmit peaks on the ESP32-S3 can exceed 300 mA, which is above 1C for a 300 mAh cell. On a low or cold battery, the voltage can sag enough to trip the brownout detector during a sync or OTA update, and the watch resets. A low-ESR capacitor (100–470 µF) close to the board's supply input helps. To reduce the risk, the firmware skips cloud syncs below 20 % battery and refuses OTA updates below 30 %, unless the watch is charging (see [Low-battery protection](#low-battery-protection)).
+- **Charging:** charging detection in the firmware is voltage-based only (battery ≥ 4.22 V). The charger and protection circuit for the cell are external to this firmware. If a TP4056-type charger is used, set its charge current to suit a 300 mAh cell (about 150–300 mA, not the common 1 A default).
+- **Constant drains in deep sleep** set how long the watch lasts unused:
+  - The battery divider (10 kΩ + 15 kΩ) draws about 0.16 mA all the time.
+  - The board's voltage regulator has its own standby current.
+  - The CST816S touch controller is put into its standby mode before deep sleep, and its reset pin is held high so it stays there. A small standby current remains.
+
+  Measure the deep-sleep current with a meter to know the real standby time.
 
 ---
 
@@ -100,7 +123,7 @@ All I2C devices share one bus: **SDA GPIO 11, SCL GPIO 12**. Pins are defined in
 | Board | ESP32S3 Dev Module (esp32 core **2.0.12**) |
 | USB CDC On Boot | **Enabled** (the build stops with an error otherwise, see `BP.h`) |
 | USB Mode | **Hardware CDC and JTAG** (TinyUSB can hang serial output after sleep) |
-| Partition Scheme | A scheme with two OTA app slots of at least 1.7 MB, e.g. **Minimal SPIFFS (1.9 MB APP with OTA)** |
+| Partition Scheme | **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Any scheme with two OTA app slots of at least 1.7 MB works. |
 | Flash size | Match your module (4 MB on the ESP32-S3-Zero) |
 
 The firmware is about 1.66 MB, which does **not** fit the default 1.2 MB app partition.
@@ -177,8 +200,8 @@ The architecture diagram at the top shows five layers:
 - **Light sleep** keeps RAM, so the watch resumes instantly. It wakes on the button (GPIO low level) or a timer set to the next scheduled job (auto-sync, auto-measure, deep-sleep deadline).
 - **Deep sleep sequence** (`enter_deep_sleep()`):
   1. Stop the sensors.
-  2. Upload any queued readings (the *final sync*, up to 10 s to connect). A button press during this cancels deep sleep and returns to ACTIVE.
-  3. Turn Wi-Fi and the display off, and hold the display pins.
+  2. Upload any queued readings (the *final sync*, up to 10 s to connect). A button press during this cancels deep sleep and returns to ACTIVE. The final sync is skipped below `LOW_BATTERY_SYNC_PERCENT` (the readings stay queued in RTC memory).
+  3. Turn Wi-Fi and the display off, put the touch controller into standby, and hold the display and touch-reset pins.
   4. Arm the ext0 wake on GPIO 1, save the monotonic clock, and sleep.
 - **Waking from deep sleep** is a reboot: `setup()` runs again (about 1 to 1.5 s until the screen shows). The queue and last readings survive in RTC memory, the time survives in the external RTC. Continuous Measuring and brightness return to their defaults.
 
@@ -249,13 +272,25 @@ Triggered by **Sync Now** (Screen 6), automatically every 60 min, and once befor
 
 If a response contains `"new_token"`, it is saved to NVS and replaces the device token ("User Assigned!").
 
+#### Low-battery protection
+
+Wi-Fi peaks can brown out a low 300 mAh cell (see [Notes on these parts](#notes-on-these-parts)), so on battery power:
+
+| Action | Skipped below | What happens |
+|---|---|---|
+| Cloud sync (Sync Now, auto-sync) | `LOW_BATTERY_SYNC_PERCENT` (20 %, about 3.55 V) | Toast **Battery low - sync skipped**; readings stay queued |
+| Final sync before deep sleep | `LOW_BATTERY_SYNC_PERCENT` | Skipped silently; the watch goes straight to deep sleep |
+| OTA update (Confirm on Screen 8) | `OTA_MIN_BATTERY_PERCENT` (30 %) | Toast **Charge battery to 30% to update** |
+
+The checks are bypassed while charging (battery ≥ 4.22 V) and when no battery is detected on the divider (below 2.5 V, for example when powered from USB only).
+
 ### Time keeping
 
 - **Time zone:** IST (`IST-5:30`), set in `init_RTC()`.
 - **Boot:** `init_RTC()` checks the PCF85263A, forces 24-hour mode, and treats the stored time as valid unless the oscillator-stop flag or STOP bit is set.
 - **NTP:** started whenever Wi-Fi connects. The reply arrives in the background (SNTP callback). `syncTimeRTC()` then writes it to the RTC: set STOP, clear the prescaler, burst-write the calendar, release STOP, then read back to verify.
 - **Which time is shown** (`readRTC()`):
-  1. The RTC, if valid.
+  1. The RTC, if valid. The calendar registers are read by `rtcReadCalendar()`, which masks the status bits (OS in Seconds, EMON in Minutes). The library's `rtc.time()` doesn't mask them, and a set EMON bit made it read 17:47 as 19:07.
   2. Otherwise the ESP32 system clock, once NTP has set it this boot. This covers a failed RTC write.
   3. Otherwise unknown: the clock shows `--:--`.
 
@@ -274,7 +309,7 @@ The hotspot closes itself after 5 min. Inputs are validated: SSID 1 to 32 charac
 ### OTA firmware updates
 
 1. **Screen 8** shows the current version (`currentFirmwareVersion` in [`ota.h`](ota.h)) and fetches the latest from `version.txt` on GitHub.
-2. **Confirm** downloads `firmwareBaseUrl + <version> + firmwareFilename`, which is a GitHub release asset, and writes it with `Update`. A progress bar shows the download.
+2. **Confirm** downloads `firmwareBaseUrl + <version> + firmwareFilename`, which is a GitHub release asset, and writes it with `Update`. A progress bar shows the download. On battery below `OTA_MIN_BATTERY_PERCENT` (30 %), the update is refused until the watch is charged.
 3. On success the watch restarts into the new firmware. `esp_ota_mark_app_valid_cancel_rollback()` is called at the end of `setup()`.
 
 ### Robustness: watchdog and non-blocking rules
@@ -321,6 +356,8 @@ The UI is generated by **SquareLine Studio 1.6.1** (LVGL 8.3.11). Edit the `Squa
 | `DEEP_SLEEP_ENABLED` | 1 | 0 = stay in IDLE forever |
 | `DEEP_SLEEP_TIMEOUT_MS` | 180 000 | Extra time in IDLE before deep sleep |
 | `DEEP_SLEEP_FINAL_SYNC` | 1 | Upload queued readings before deep sleep |
+| `LOW_BATTERY_SYNC_PERCENT` | 20 | Skip cloud syncs (incl. the final sync) below this battery %, unless charging |
+| `OTA_MIN_BATTERY_PERCENT` | 30 | Refuse OTA updates below this battery %, unless charging |
 | `DEFAULT_BRIGHTNESS` | 0 | Boot brightness, 0–100 % (0 = dimmest, still visible) |
 | `DEBUG_RTC`, `DEBUG_BUTTON` | 1 | Debug logging (see below) |
 | `DEBUG_NO_SLEEP` | 0 | 1 = never light/deep sleep, so USB serial stays connected |
@@ -382,3 +419,4 @@ Enable the flags in [`config.h`](config.h) and open the Serial Monitor at 115200
 - **SpO2 is uncalibrated:** `103 − 17·R` is an empirical line. Calibrate `SPO2_CAL_A/B` against a reference pulse oximeter. This is not a medical device.
 - **NTP may be blocked:** on networks that block UDP 123, syncs upload data but report "time pending".
 - **Settings reset on deep sleep:** Continuous Measuring and brightness are not saved across deep sleep or reboot.
+- **Low-battery guard while charging:** "charging" is detected only once the battery reaches 4.22 V. A flat battery that has just been plugged in reads lower than that, so syncs and OTA stay blocked until it charges past 20 % / 30 % or reaches the charge voltage.

@@ -705,6 +705,15 @@ void update_battery() {
   stored_battery = calculateBatteryPercentage(smoothed_batt_v);
 }
 
+// True when the battery is too low for Wi-Fi transmit peaks (sync / OTA).
+// Charging: always allowed. A reading near 0 V means no battery is connected
+// (bench, USB power only) - also allowed, so development isn't blocked.
+bool battery_too_low_for_wifi(int min_percent) {
+  if (is_charging) return false;
+  if (smoothed_batt_v < 2.5f) return false;   // no battery on the divider
+  return stored_battery < min_percent;
+}
+
 void update_clock_ui() {
   RTC_Data current = readRTC();
 
@@ -794,6 +803,10 @@ static bool final_sync_pump() {               // false = button pressed, abort
 // the button meanwhile, i.e. deep sleep should be cancelled.
 bool final_sync_before_deep_sleep() {
   if (pq.count == 0 || g_wifi_ssid == "") return true;
+  if (battery_too_low_for_wifi(LOW_BATTERY_SYNC_PERCENT)) {
+    PWR_LOG("final sync skipped: battery %d%% < %d%% (readings stay queued)", stored_battery, LOW_BATTERY_SYNC_PERCENT);
+    return true;
+  }
 
   button_irq_pressed = false;
   attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), button_irq, FALLING);
@@ -832,8 +845,14 @@ void enter_deep_sleep() {
 #endif
   WiFi.disconnect(true, true); WiFi.mode(WIFI_OFF);
   analogWrite(TFT_BL_PIN, 0); display_sleep();
+  // Touch controller into its deep-standby mode (register 0xA5 = 0x03). Only a
+  // reset wakes it, which touch.begin() does in setup() after the wake-up. Its
+  // RST pin is held HIGH during deep sleep so it can't float and reset the chip.
+  detachInterrupt(digitalPinToInterrupt(TOUCH_INT_PIN));
+  touch.sleep();
   digitalWrite(TFT_CS_PIN, HIGH); pinMode(TFT_RST_PIN, OUTPUT); digitalWrite(TFT_RST_PIN, HIGH);
-  gpio_hold_en((gpio_num_t)TFT_BL_PIN); gpio_hold_en((gpio_num_t)TFT_CS_PIN); gpio_hold_en((gpio_num_t)TFT_RST_PIN); gpio_deep_sleep_hold_en();
+  gpio_hold_en((gpio_num_t)TFT_BL_PIN); gpio_hold_en((gpio_num_t)TFT_CS_PIN); gpio_hold_en((gpio_num_t)TFT_RST_PIN);
+  gpio_hold_en((gpio_num_t)TOUCH_RST_PIN); gpio_deep_sleep_hold_en();
   unsigned long t = millis(); while (digitalRead(BUTTON_PIN) == LOW && millis() - t < 3000) delay(10);  
   esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0); rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN); rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
@@ -921,6 +940,7 @@ void setup() {
   esp_task_wdt_init(LOOP_WDT_TIMEOUT_S, true);
   esp_task_wdt_add(NULL);
   gpio_deep_sleep_hold_dis(); gpio_hold_dis((gpio_num_t)TFT_BL_PIN); gpio_hold_dis((gpio_num_t)TFT_CS_PIN); gpio_hold_dis((gpio_num_t)TFT_RST_PIN);
+  gpio_hold_dis((gpio_num_t)TOUCH_RST_PIN);
   setCpuFrequencyMhz(ACTIVE_CPU_MHZ); Serial.begin(115200);
 
   esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
@@ -1094,6 +1114,11 @@ void loop() {
     if (g_wifi_ssid == "") {
       show_toast("No Wi-Fi setup!");
       sync_state = SYNC_IDLE;
+    } else if (battery_too_low_for_wifi(LOW_BATTERY_SYNC_PERCENT)) {
+      // Wi-Fi peaks could brown out a low battery; readings stay queued
+      PWR_LOG("sync skipped: battery %d%% < %d%%", stored_battery, LOW_BATTERY_SYNC_PERCENT);
+      show_toast("Battery low - sync skipped");
+      sync_state = SYNC_IDLE;
     } else if (is_provisioning) {
       show_toast("Sync skipped: Wi-Fi setup active");
       sync_state = SYNC_IDLE;
@@ -1253,7 +1278,14 @@ void loop() {
 
   if (trigger_ota_process) {
     trigger_ota_process = false;
-    if (g_wifi_ssid == "") { _ui_opacity_set(ui_Popup1, 0); _ui_opacity_set(ui_Popup2, 255); lv_timer_create([](lv_timer_t* t){ _ui_opacity_set(ui_Popup2, 0); lv_timer_del(t); }, 3000, NULL); } 
+    if (battery_too_low_for_wifi(OTA_MIN_BATTERY_PERCENT)) {
+      // A brownout mid-download would fail the update (the old firmware stays)
+      PWR_LOG("OTA refused: battery %d%% < %d%%", stored_battery, OTA_MIN_BATTERY_PERCENT);
+      _ui_opacity_set(ui_Popup1, 0);
+      char msg[40]; snprintf(msg, sizeof(msg), "Charge battery to %d%% to update", OTA_MIN_BATTERY_PERCENT);
+      show_toast(msg);
+    }
+    else if (g_wifi_ssid == "") { _ui_opacity_set(ui_Popup1, 0); _ui_opacity_set(ui_Popup2, 255); lv_timer_create([](lv_timer_t* t){ _ui_opacity_set(ui_Popup2, 0); lv_timer_del(t); }, 3000, NULL); } 
     else {
       String latest = fetchLatestVersion();
       if (latest != "" && latest != currentFirmwareVersion) {
